@@ -44,9 +44,9 @@ func begin(t *testing.T, pool *pgxpool.Pool) pgx.Tx {
 	return tx
 }
 
-type testUser struct{ id, main, cashback string }
+type testUser struct{ id, main string }
 
-// createUser makes a user with a main and a cash back account in currency.
+// createUser makes a user with a main account in currency.
 func createUser(t *testing.T, q *db.Queries, email, currency string) testUser {
 	t.Helper()
 	ctx := context.Background()
@@ -54,31 +54,32 @@ func createUser(t *testing.T, q *db.Queries, email, currency string) testUser {
 	if err != nil {
 		t.Fatal(err)
 	}
-	u := testUser{id: id}
-	for _, kind := range []string{"main", "cashback"} {
-		acc, err := q.UpsertAccount(ctx, db.UpsertAccountParams{UserID: id, Kind: kind, Currency: currency})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if kind == "main" {
-			u.main = acc
-		} else {
-			u.cashback = acc
-		}
+	main, err := q.UpsertAccount(ctx, db.UpsertAccountParams{UserID: id, Kind: "main", Currency: currency})
+	if err != nil {
+		t.Fatal(err)
 	}
-	return u
+	return testUser{id: id, main: main}
 }
 
-func insert(t *testing.T, q *db.Queries, p db.InsertTransactionParams) {
+// move posts one entry between the user's main account and master inside
+// q's transaction: kind "in" (a top up named name) or "out" (a withdrawal
+// named name). For list tests; rows land at at.
+func move(t *testing.T, q *db.Queries, u testUser, currency, kind, name string, amount int64, at time.Time) {
 	t.Helper()
-	if p.Name == "" {
-		p.Name, p.Description = "x", "x"
+	ctx := context.Background()
+	master, err := q.UpsertMasterAccount(ctx, currency)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if p.CreatedAt.IsZero() {
-		p.CreatedAt = time.Now()
+	e := entry{kind: EntryTopUp, currency: currency, amount: amount, at: at,
+		from: leg{account: master, name: "x", description: "x", master: true},
+		to:   leg{account: u.main, name: name, description: "x"}}
+	if kind == "out" {
+		e.kind = EntryWithdrawal
+		e.from, e.to = leg{account: u.main, name: name, description: "x"}, leg{account: master, name: "x", description: "x", master: true}
 	}
-	if _, err := q.InsertTransaction(context.Background(), p); err != nil {
-		t.Fatalf("insert %+v: %v", p, err)
+	if _, err := post(ctx, q, e); err != nil {
+		t.Fatalf("post %s %s: %v", kind, name, err)
 	}
 }
 
@@ -110,6 +111,16 @@ func TestMigrateIsIdempotent(t *testing.T) {
 	}
 }
 
+// fund gives the account money without a ledger entry, so list tests can
+// post withdrawals without an opening row. Only inside a rolled-back
+// transaction: it breaks ReconcileAccounts.
+func fund(t *testing.T, tx pgx.Tx, accountID string) {
+	t.Helper()
+	if _, err := tx.Exec(context.Background(), "UPDATE accounts SET balance_minor = 1000000000 WHERE id = $1", accountID); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestListTransactionsScopesByUser(t *testing.T) {
 	pool := openTestDB(t)
 	ctx := context.Background()
@@ -121,15 +132,14 @@ func TestListTransactionsScopesByUser(t *testing.T) {
 	// Above JS's Number.MAX_SAFE_INTEGER (2^53 - 1): must survive exactly.
 	const big = int64(9_007_199_254_740_993)
 	at := time.Now().Truncate(time.Microsecond)
-	insert(t, q, db.InsertTransactionParams{AccountID: a.main, Kind: "in", AmountMinor: big, Currency: "USD", CreatedAt: at})
-	insert(t, q, db.InsertTransactionParams{AccountID: a.cashback, Kind: "cashback", AmountMinor: 500, Currency: "USD"})
-	insert(t, q, db.InsertTransactionParams{AccountID: b.main, Kind: "in", AmountMinor: 100, Currency: "USD"})
+	move(t, q, a, "USD", "in", "Top up", big, at)
+	move(t, q, b, "USD", "in", "Top up", 100, at)
 
 	rows, err := q.ListTransactions(ctx, db.ListTransactionsParams{UserID: a.id, Limit: 10})
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Only a's main account: not b's row, not a's cash back row.
+	// Only a's main account: not b's row, not the master account's leg.
 	if len(rows) != 1 {
 		t.Fatalf("got %d rows, want 1: %+v", len(rows), rows)
 	}
@@ -144,8 +154,10 @@ func TestListTransactionsScopesByUser(t *testing.T) {
 func TestListTransactionsPaging(t *testing.T) {
 	pool := openTestDB(t)
 	ctx := context.Background()
-	q := db.New(begin(t, pool))
+	tx := begin(t, pool)
+	q := db.New(tx)
 	u := createUser(t, q, "paging@test.example", "IDR")
+	fund(t, tx, u.main)
 
 	base := time.Now().Truncate(time.Microsecond)
 	for i := range 7 {
@@ -155,11 +167,11 @@ func TestListTransactionsPaging(t *testing.T) {
 		if i == 6 {
 			name = "50% off_sale"
 		}
-		kind, amount := "out", int64(-100)
+		kind := "out"
 		if i%3 == 0 {
-			kind, amount = "in", 100
+			kind = "in"
 		}
-		insert(t, q, db.InsertTransactionParams{AccountID: u.main, Name: name, Description: "x", Kind: kind, AmountMinor: amount, Currency: "IDR", CreatedAt: at})
+		move(t, q, u, "IDR", kind, name, 100, at)
 	}
 	all, err := q.ListTransactions(ctx, db.ListTransactionsParams{UserID: u.id, Limit: 100})
 	if err != nil || len(all) != 7 {
@@ -212,8 +224,7 @@ func TestListTransactionsPaging(t *testing.T) {
 
 // A user with main accounts in two currencies gets one list across both,
 // newest first, paged without gaps or repeats: each account is read in
-// order separately (LATERAL), then merged. Searching and the kind filter
-// page the same way.
+// order separately (LATERAL), then merged. Searching pages the same way.
 func TestListTransactionsAcrossMainAccounts(t *testing.T) {
 	pool := openTestDB(t)
 	ctx := context.Background()
@@ -227,20 +238,20 @@ func TestListTransactionsAcrossMainAccounts(t *testing.T) {
 	base := time.Now().Truncate(time.Microsecond)
 	var want []string // newest first
 	for i := range 10 {
-		acct, cur := u.main, "IDR"
+		acct, cur := u, "IDR"
 		if i%3 == 1 {
-			acct, cur = usd, "USD"
+			acct, cur = testUser{id: u.id, main: usd}, "USD"
 		}
 		name := fmt.Sprintf("Shop %d", i)
 		if i%2 == 0 {
 			name = fmt.Sprintf("Kopi %d", i)
 		}
-		insert(t, q, db.InsertTransactionParams{AccountID: acct, Name: name, Description: "x", Kind: "out", AmountMinor: -100,
-			Currency: cur, CreatedAt: base.Add(-time.Duration(i) * time.Minute)})
+		move(t, q, acct, cur, "in", name, 100, base.Add(-time.Duration(i)*time.Minute))
+		want = append(want, name)
 	}
 
 	page := func(search string) []string {
-		var ids []string
+		var names []string
 		var before *time.Time
 		var beforeID *string
 		for {
@@ -259,20 +270,13 @@ func TestListTransactionsAcrossMainAccounts(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, r := range rows {
-				ids = append(ids, r.Name)
+				names = append(names, r.Name)
 			}
 			if len(rows) == 0 {
-				return ids
+				return names
 			}
 			last := rows[len(rows)-1]
 			before, beforeID = &last.CreatedAt, &last.ID
-		}
-	}
-	for i := range 10 {
-		if i%2 == 0 {
-			want = append(want, fmt.Sprintf("Kopi %d", i))
-		} else {
-			want = append(want, fmt.Sprintf("Shop %d", i))
 		}
 	}
 	if got := page(""); fmt.Sprint(got) != fmt.Sprint(want) {
@@ -283,83 +287,96 @@ func TestListTransactionsAcrossMainAccounts(t *testing.T) {
 	}
 }
 
-func TestStoredBalancesReconcile(t *testing.T) {
-	pool := openTestDB(t)
-	ctx := context.Background()
-	q := db.New(begin(t, pool))
-
-	u := createUser(t, q, "c@test.example", "IDR")
-	insert(t, q, db.InsertTransactionParams{AccountID: u.main, Kind: "in", AmountMinor: 1_000_000, Currency: "IDR"})
-	insert(t, q, db.InsertTransactionParams{AccountID: u.main, Kind: "out", AmountMinor: -350_000, Currency: "IDR"})
-
-	// The insert alone leaves the stored balance behind.
-	if drift, err := q.ReconcileAccounts(ctx); err != nil || len(drift) != 1 {
-		t.Fatalf("before sync: drift = %+v, err = %v; want 1 account", drift, err)
-	}
-	for _, id := range []string{u.main, u.cashback} {
-		if err := q.SyncAccountBalance(ctx, id); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if drift, err := q.ReconcileAccounts(ctx); err != nil || len(drift) != 0 {
-		t.Fatalf("after sync: drift = %+v, err = %v; want none", drift, err)
-	}
-
-	accounts, err := q.ListAccounts(ctx, u.id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(accounts) != 2 || accounts[0].Kind != "main" || accounts[0].BalanceMinor != 650_000 || accounts[1].BalanceMinor != 0 {
-		t.Errorf("accounts = %+v, want main 650000 then cashback 0", accounts)
-	}
-}
-
 func TestConstraints(t *testing.T) {
 	pool := openTestDB(t)
 	ctx := context.Background()
 
-	// Each case gets a fresh user and transaction; the statement must fail.
+	// posting inserts one leg of a fresh 100 IDR entry.
+	posting := func(q *db.Queries, p db.InsertPostingParams) error {
+		if p.EntryID == "" {
+			id, err := q.InsertJournalEntry(ctx, db.InsertJournalEntryParams{Kind: EntryTopUp, Currency: "IDR", AmountMinor: 100, CreatedAt: time.Now()})
+			if err != nil {
+				return err
+			}
+			p.EntryID = id
+		}
+		p.Name, p.Description, p.CreatedAt = "x", "x", time.Now()
+		_, err := q.InsertPosting(ctx, p)
+		return err
+	}
+
+	// Each case gets a fresh user and transaction, with the balance check
+	// run per statement instead of at commit; the case must fail.
 	tests := []struct {
 		name string
 		run  func(q *db.Queries, tx pgx.Tx, u testUser) error
 	}{
+		{"one-legged entry", func(q *db.Queries, tx pgx.Tx, u testUser) error {
+			return posting(q, db.InsertPostingParams{AccountID: u.main, Kind: "in", AmountMinor: 100, Currency: "IDR"})
+		}},
+		{"legs don't match the entry's amount", func(q *db.Queries, tx pgx.Tx, u testUser) error {
+			master, _ := q.UpsertMasterAccount(ctx, "IDR")
+			id, _ := q.InsertJournalEntry(ctx, db.InsertJournalEntryParams{Kind: EntryTopUp, Currency: "IDR", AmountMinor: 50, CreatedAt: time.Now()})
+			// Defer the check so both legs are in before it runs.
+			tx.Exec(ctx, "SET CONSTRAINTS transactions_entry_balanced DEFERRED")
+			posting(q, db.InsertPostingParams{EntryID: id, AccountID: master, Kind: "out", AmountMinor: -100, Currency: "IDR"})
+			posting(q, db.InsertPostingParams{EntryID: id, AccountID: u.main, Kind: "in", AmountMinor: 100, Currency: "IDR"})
+			_, err := tx.Exec(ctx, "SET CONSTRAINTS transactions_entry_balanced IMMEDIATE")
+			return err
+		}},
 		{"money in with negative amount", func(q *db.Queries, tx pgx.Tx, u testUser) error {
-			return insertErr(q, db.InsertTransactionParams{AccountID: u.main, Kind: "in", AmountMinor: -100, Currency: "IDR"})
+			return posting(q, db.InsertPostingParams{AccountID: u.main, Kind: "in", AmountMinor: -100, Currency: "IDR"})
 		}},
 		{"money out with positive amount", func(q *db.Queries, tx pgx.Tx, u testUser) error {
-			return insertErr(q, db.InsertTransactionParams{AccountID: u.main, Kind: "out", AmountMinor: 100, Currency: "IDR"})
+			return posting(q, db.InsertPostingParams{AccountID: u.main, Kind: "out", AmountMinor: 100, Currency: "IDR"})
 		}},
 		{"zero amount", func(q *db.Queries, tx pgx.Tx, u testUser) error {
-			return insertErr(q, db.InsertTransactionParams{AccountID: u.main, Kind: "in", AmountMinor: 0, Currency: "IDR"})
+			return posting(q, db.InsertPostingParams{AccountID: u.main, Kind: "in", AmountMinor: 0, Currency: "IDR"})
 		}},
 		{"unknown kind", func(q *db.Queries, tx pgx.Tx, u testUser) error {
-			return insertErr(q, db.InsertTransactionParams{AccountID: u.main, Kind: "refund", AmountMinor: 100, Currency: "IDR"})
-		}},
-		{"unknown account", func(q *db.Queries, tx pgx.Tx, u testUser) error {
-			return insertErr(q, db.InsertTransactionParams{AccountID: "00000000-0000-0000-0000-000000000000", Kind: "in", AmountMinor: 100, Currency: "IDR"})
+			return posting(q, db.InsertPostingParams{AccountID: u.main, Kind: "cashback", AmountMinor: 100, Currency: "IDR"})
 		}},
 		{"currency differs from account", func(q *db.Queries, tx pgx.Tx, u testUser) error {
-			return insertErr(q, db.InsertTransactionParams{AccountID: u.main, Kind: "in", AmountMinor: 100, Currency: "USD"})
+			return posting(q, db.InsertPostingParams{AccountID: u.main, Kind: "in", AmountMinor: 100, Currency: "USD"})
 		}},
-		{"negative stored balance", func(q *db.Queries, tx pgx.Tx, u testUser) error {
-			if err := insertErr(q, db.InsertTransactionParams{AccountID: u.main, Kind: "out", AmountMinor: -100, Currency: "IDR"}); err != nil {
-				return nil // the insert itself must succeed; only the balance may not go negative
-			}
-			return q.SyncAccountBalance(ctx, u.main)
+		{"unknown entry kind", func(q *db.Queries, tx pgx.Tx, u testUser) error {
+			_, err := q.InsertJournalEntry(ctx, db.InsertJournalEntryParams{Kind: "payment", Currency: "IDR", AmountMinor: 100, CreatedAt: time.Now()})
+			return err
+		}},
+		{"negative user balance", func(q *db.Queries, tx pgx.Tx, u testUser) error {
+			_, err := q.AddToBalance(ctx, db.AddToBalanceParams{ID: u.main, DeltaMinor: -1})
+			return err
 		}},
 		{"duplicate account", func(q *db.Queries, tx pgx.Tx, u testUser) error {
 			// UpsertAccount would return the existing row; a plain insert must fail.
 			_, err := tx.Exec(ctx, "INSERT INTO accounts (user_id, kind, currency) VALUES ($1, 'main', 'IDR')", u.id)
 			return err
 		}},
+		{"second master account", func(q *db.Queries, tx pgx.Tx, u testUser) error {
+			q.UpsertMasterAccount(ctx, "IDR")
+			_, err := tx.Exec(ctx, "INSERT INTO accounts (kind, currency) VALUES ('master', 'IDR')")
+			return err
+		}},
+		{"master account owned by a user", func(q *db.Queries, tx pgx.Tx, u testUser) error {
+			_, err := tx.Exec(ctx, "INSERT INTO accounts (user_id, kind, currency) VALUES ($1, 'master', 'USD')", u.id)
+			return err
+		}},
 		{"uppercase email", func(q *db.Queries, tx pgx.Tx, u testUser) error {
 			_, err := q.UpsertUser(ctx, db.UpsertUserParams{Email: "Upper@test.example", Name: "x"})
+			return err
+		}},
+		{"malformed wallet id", func(q *db.Queries, tx pgx.Tx, u testUser) error {
+			w := "12345"
+			_, err := q.UpsertUser(ctx, db.UpsertUserParams{Email: "wallet@test.example", Name: "x", WalletID: &w})
 			return err
 		}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			tx := begin(t, pool)
+			if _, err := tx.Exec(ctx, "SET CONSTRAINTS transactions_entry_balanced IMMEDIATE"); err != nil {
+				t.Fatal(err)
+			}
 			q := db.New(tx)
 			u := createUser(t, q, "d@test.example", "IDR")
 			if err := tt.run(q, tx, u); err == nil {
@@ -367,10 +384,4 @@ func TestConstraints(t *testing.T) {
 			}
 		})
 	}
-}
-
-func insertErr(q *db.Queries, p db.InsertTransactionParams) error {
-	p.Name, p.Description, p.CreatedAt = "x", "x", time.Now()
-	_, err := q.InsertTransaction(context.Background(), p)
-	return err
 }

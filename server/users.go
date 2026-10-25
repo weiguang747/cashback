@@ -18,6 +18,8 @@ type user struct {
 	ID    string `json:"id"`
 	Email string `json:"email"`
 	Name  string `json:"name"`
+	// The public id others pay this user by (shown as their QR code).
+	WalletID string `json:"walletId"`
 }
 
 const userKey = "user"
@@ -61,7 +63,7 @@ func requireUser(s store, users *userCache) gin.HandlerFunc {
 			return
 		}
 
-		u := user{ID: row.ID, Email: row.Email, Name: row.Name}
+		u := user{ID: row.ID, Email: row.Email, Name: row.Name, WalletID: row.WalletID}
 		users.put(u)
 		setCurrentUser(c, u)
 	}

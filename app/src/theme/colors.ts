@@ -88,7 +88,7 @@ export const colors = {
   onDisabled: palette.slate400,
 } as const;
 
-/** Tinted tiles used for avatars, merchants and transaction rows. */
+/** Tinted tiles used for avatars and transaction rows. */
 export const tones = {
   neutral: { bg: palette.sand100, fg: palette.slate600 },
   positive: { bg: palette.forest100, fg: palette.forest700 },

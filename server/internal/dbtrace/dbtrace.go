@@ -1,6 +1,6 @@
 // Package dbtrace measures database time per request and logs slow queries,
 // so the access log shows where a request's time went: in queries
-// (including waiting on row locks, such as a campaign under load) or
+// (including waiting on row locks, such as a busy account) or
 // waiting for a connection.
 //
 // Queries are identified by their sqlc name ("GetUser"), never by SQL text

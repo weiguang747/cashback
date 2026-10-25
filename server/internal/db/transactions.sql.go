@@ -10,137 +10,8 @@ import (
 	"time"
 )
 
-const getTransactionByIdempotencyKey = `-- name: GetTransactionByIdempotencyKey :one
-SELECT t.id, t.name, t.description, t.kind, t.amount_minor, t.currency, c.minor_unit, t.created_at
-FROM transactions t
-JOIN currencies c ON c.code = t.currency
-WHERE t.account_id = $1 AND t.idempotency_key = $2
-`
-
-type GetTransactionByIdempotencyKeyParams struct {
-	AccountID      string
-	IdempotencyKey *string
-}
-
-type GetTransactionByIdempotencyKeyRow struct {
-	ID          string
-	Name        string
-	Description string
-	Kind        string
-	AmountMinor int64
-	Currency    string
-	MinorUnit   int16
-	CreatedAt   time.Time
-}
-
-func (q *Queries) GetTransactionByIdempotencyKey(ctx context.Context, arg GetTransactionByIdempotencyKeyParams) (GetTransactionByIdempotencyKeyRow, error) {
-	row := q.db.QueryRow(ctx, getTransactionByIdempotencyKey, arg.AccountID, arg.IdempotencyKey)
-	var i GetTransactionByIdempotencyKeyRow
-	err := row.Scan(
-		&i.ID,
-		&i.Name,
-		&i.Description,
-		&i.Kind,
-		&i.AmountMinor,
-		&i.Currency,
-		&i.MinorUnit,
-		&i.CreatedAt,
-	)
-	return i, err
-}
-
-const insertPayment = `-- name: InsertPayment :one
-INSERT INTO transactions (account_id, name, description, kind, amount_minor, currency, created_at, idempotency_key)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-RETURNING id, name, description, kind, amount_minor, currency,
-          (SELECT c.minor_unit FROM currencies c WHERE c.code = transactions.currency) AS minor_unit, created_at
-`
-
-type InsertPaymentParams struct {
-	AccountID      string
-	Name           string
-	Description    string
-	Kind           string
-	AmountMinor    int64
-	Currency       string
-	CreatedAt      time.Time
-	IdempotencyKey *string
-}
-
-type InsertPaymentRow struct {
-	ID          string
-	Name        string
-	Description string
-	Kind        string
-	AmountMinor int64
-	Currency    string
-	MinorUnit   int16
-	CreatedAt   time.Time
-}
-
-// Records a payment and returns it as GetTransactionByIdempotencyKey
-// would, so Pay needn't read it back.
-func (q *Queries) InsertPayment(ctx context.Context, arg InsertPaymentParams) (InsertPaymentRow, error) {
-	row := q.db.QueryRow(ctx, insertPayment,
-		arg.AccountID,
-		arg.Name,
-		arg.Description,
-		arg.Kind,
-		arg.AmountMinor,
-		arg.Currency,
-		arg.CreatedAt,
-		arg.IdempotencyKey,
-	)
-	var i InsertPaymentRow
-	err := row.Scan(
-		&i.ID,
-		&i.Name,
-		&i.Description,
-		&i.Kind,
-		&i.AmountMinor,
-		&i.Currency,
-		&i.MinorUnit,
-		&i.CreatedAt,
-	)
-	return i, err
-}
-
-const insertTransaction = `-- name: InsertTransaction :one
-INSERT INTO transactions (account_id, name, description, kind, amount_minor, currency, created_at, idempotency_key)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-RETURNING id
-`
-
-type InsertTransactionParams struct {
-	AccountID      string
-	Name           string
-	Description    string
-	Kind           string
-	AmountMinor    int64
-	Currency       string
-	CreatedAt      time.Time
-	IdempotencyKey *string
-}
-
-func (q *Queries) InsertTransaction(ctx context.Context, arg InsertTransactionParams) (string, error) {
-	row := q.db.QueryRow(ctx, insertTransaction,
-		arg.AccountID,
-		arg.Name,
-		arg.Description,
-		arg.Kind,
-		arg.AmountMinor,
-		arg.Currency,
-		arg.CreatedAt,
-		arg.IdempotencyKey,
-	)
-	var id string
-	err := row.Scan(&id)
-	return id, err
-}
-
 const listTransactions = `-- name: ListTransactions :many
-SELECT t.id, t.name, t.description, t.kind, t.amount_minor, t.currency, c.minor_unit, t.created_at,
-       ca.amount_minor AS cashback_minor
+SELECT t.id, t.name, t.description, t.kind, t.amount_minor, t.currency, c.minor_unit, t.created_at
 FROM accounts a
 CROSS JOIN LATERAL (
     SELECT t.id, t.name, t.description, t.kind, t.amount_minor, t.currency, t.created_at
@@ -153,7 +24,6 @@ CROSS JOIN LATERAL (
     LIMIT $4::int
 ) t
 JOIN currencies c ON c.code = t.currency
-LEFT JOIN cashback_awards ca ON ca.payment_transaction_id = t.id
 WHERE a.user_id = $5::uuid AND a.kind = 'main'
 ORDER BY t.created_at DESC, t.id DESC
 LIMIT $4::int
@@ -168,19 +38,17 @@ type ListTransactionsParams struct {
 }
 
 type ListTransactionsRow struct {
-	ID            string
-	Name          string
-	Description   string
-	Kind          string
-	AmountMinor   int64
-	Currency      string
-	MinorUnit     int16
-	CreatedAt     time.Time
-	CashbackMinor *int64
+	ID          string
+	Name        string
+	Description string
+	Kind        string
+	AmountMinor int64
+	Currency    string
+	MinorUnit   int16
+	CreatedAt   time.Time
 }
 
-// One page of a user's main-account activity, newest first, with the cash
-// back each payment earned (NULL if none). The page starts after the cursor
+// One page of a user's main-account activity, newest first. The page starts after the cursor
 // (created_at, id) of the previous page's last row; NULL starts at the
 // newest. kind is an optional filter.
 //
@@ -212,7 +80,6 @@ func (q *Queries) ListTransactions(ctx context.Context, arg ListTransactionsPara
 			&i.Currency,
 			&i.MinorUnit,
 			&i.CreatedAt,
-			&i.CashbackMinor,
 		); err != nil {
 			return nil, err
 		}
@@ -225,8 +92,7 @@ func (q *Queries) ListTransactions(ctx context.Context, arg ListTransactionsPara
 }
 
 const searchTransactions = `-- name: SearchTransactions :many
-SELECT t.id, t.name, t.description, t.kind, t.amount_minor, t.currency, c.minor_unit, t.created_at,
-       ca.amount_minor AS cashback_minor
+SELECT t.id, t.name, t.description, t.kind, t.amount_minor, t.currency, c.minor_unit, t.created_at
 FROM accounts a
 CROSS JOIN LATERAL (
     SELECT t.id, t.name, t.description, t.kind, t.amount_minor, t.currency, t.created_at
@@ -240,7 +106,6 @@ CROSS JOIN LATERAL (
     LIMIT $5::int
 ) t
 JOIN currencies c ON c.code = t.currency
-LEFT JOIN cashback_awards ca ON ca.payment_transaction_id = t.id
 WHERE a.user_id = $6::uuid AND a.kind = 'main'
 ORDER BY t.created_at DESC, t.id DESC
 LIMIT $5::int
@@ -256,15 +121,14 @@ type SearchTransactionsParams struct {
 }
 
 type SearchTransactionsRow struct {
-	ID            string
-	Name          string
-	Description   string
-	Kind          string
-	AmountMinor   int64
-	Currency      string
-	MinorUnit     int16
-	CreatedAt     time.Time
-	CashbackMinor *int64
+	ID          string
+	Name        string
+	Description string
+	Kind        string
+	AmountMinor int64
+	Currency    string
+	MinorUnit   int16
+	CreatedAt   time.Time
 }
 
 // ListTransactions for rows whose name matches name_pattern (ILIKE, already
@@ -298,7 +162,6 @@ func (q *Queries) SearchTransactions(ctx context.Context, arg SearchTransactions
 			&i.Currency,
 			&i.MinorUnit,
 			&i.CreatedAt,
-			&i.CashbackMinor,
 		); err != nil {
 			return nil, err
 		}

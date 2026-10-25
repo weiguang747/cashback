@@ -4,19 +4,26 @@ import { StyleSheet, View } from 'react-native';
 import { Amount, Button, Notice, ResultHero, Screen } from '@/components';
 import { colors, spacing } from '@/theme';
 
-// `insufficient` is a definite decline. `error` covers unknown outcomes
-// (timeouts, lost connections, server errors): the payment may have gone
-// through, so the screen must not promise that no money moved.
+// `insufficient` and `declined` (e.g. the wallet can't receive this
+// currency; the server's message says why) are definite refusals. `error`
+// covers unknown outcomes (timeouts, lost connections, server errors): the
+// transfer may have gone through, so the screen must not promise that no
+// money moved.
 const copy = {
   insufficient: {
-    title: 'Payment failed',
-    message: "You don't have enough balance for this payment. Please enter a smaller amount.",
+    title: 'Transfer failed',
+    message: "You don't have enough balance for this transfer. Please enter a smaller amount.",
+    notice: 'No money has left your account.',
+  },
+  declined: {
+    title: 'Transfer failed',
+    message: 'This transfer couldn’t be made.',
     notice: 'No money has left your account.',
   },
   error: {
-    title: 'Payment not confirmed',
-    message: "We couldn't confirm your payment. Please check your connection and try again.",
-    notice: 'If this payment went through, trying again won’t charge you twice.',
+    title: 'Transfer not confirmed',
+    message: "We couldn't confirm your transfer. Please check your connection and try again.",
+    notice: 'If this transfer went through, trying again won’t send it twice.',
   },
 } as const;
 
@@ -24,19 +31,22 @@ export default function PaymentFailedScreen() {
   const {
     amount,
     currency,
-    merchantId,
+    walletId,
     reason,
+    message,
     key,
   } = useLocalSearchParams<{
     amount: string;
     currency: string;
-    merchantId?: string;
+    walletId?: string;
     reason?: keyof typeof copy;
+    /** The server's explanation of a decline. */
+    message?: string;
     /** Idempotency-Key to reuse when the outcome is unknown. */
     key?: string;
   }>();
-  const declined = reason === 'insufficient';
-  const text = declined ? copy.insufficient : copy.error;
+  const declined = reason === 'insufficient' || reason === 'declined';
+  const text = copy[reason ?? 'error'] ?? copy.error;
 
   return (
     <Screen>
@@ -44,7 +54,7 @@ export default function PaymentFailedScreen() {
         status="error"
         title={text.title}
         figure={<Amount money={{ value: amount, currency }} size="md" color={colors.textMuted} strikethrough={declined} />}
-        message={text.message}
+        message={reason === 'declined' && message ? message : text.message}
       />
 
       <View style={styles.bottom}>
@@ -54,7 +64,7 @@ export default function PaymentFailedScreen() {
         <Button
           label="Try again"
           style={styles.cta}
-          onPress={() => router.replace({ pathname: '/pay', params: { merchantId, amount, currency, ...(key ? { key } : {}) } })}
+          onPress={() => router.replace({ pathname: '/pay', params: { walletId, amount, currency, ...(key ? { key } : {}) } })}
         />
         <Button label="Back to home" variant="secondary" onPress={() => router.dismissTo('/home')} />
       </View>

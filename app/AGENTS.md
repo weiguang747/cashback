@@ -44,9 +44,9 @@ Docs: https://docs.expo.dev/eas/index.md
 
 # This app: cashback wallet
 
-A wallet with payments, campaign cash back and redemption, backed by the Go API in `../server` (read `../server/AGENTS.md` for the server's money rules). The app displays money and asks the server to move it. **The server is the only authority on balances, limits and cash back**; anything the app checks is a hint for the user.
+A wallet where users send money to each other, backed by the Go API in `../server` (read `../server/AGENTS.md` for the server's money rules). Users find who to pay by scanning their QR code or typing their wallet ID, and show their own QR code to get paid. The app displays money and asks the server to move it. **The server is the only authority on balances and on who can be paid**; anything the app checks is a hint for the user.
 
-Currently Expo SDK 57, React Native 0.86, React 19, TypeScript, Hermes, running in **Expo Go**. There's no development build or EAS setup yet: everything used must be in Expo Go (`expo-localization`, `expo-secure-store` and `expo-crypto` are).
+Currently Expo SDK 57, React Native 0.86, React 19, TypeScript, Hermes, running in **Expo Go**. There's no development build or EAS setup yet: everything used must be in Expo Go (`expo-localization`, `expo-secure-store`, `expo-crypto` and `expo-camera` are; `react-native-qrcode-svg` is plain JS on `react-native-svg`).
 
 ## Running against the API
 
@@ -58,7 +58,8 @@ npx expo start                                   # then i / a, or open exp://127
 - The API URL is `EXPO_PUBLIC_API_URL`, default `http://localhost:8080` (see `.env.example`).
 - **iOS simulator:** `localhost` works as is.
 - **Android emulator:** run `adb reverse tcp:8080 tcp:8080 && adb reverse tcp:8081 tcp:8081` (adb is at `~/Library/Android/sdk/platform-tools/adb` here) so `localhost` reaches the Mac; re-run after the emulator restarts. Alternatively, set the URL to `http://10.0.2.2:8080`.
-- **Demo users:** `andi@example.com`, `sarah@example.com`, `budi@example.com` (no password). Cash back only appears while a campaign is live; see the server's `cmd/campaign`.
+- **Demo users:** `andi@example.com` (wallet ID `8100000001`, starts empty), `sarah@example.com` (`8100000002`), `budi@example.com` (`8100000003`). No password. Top anyone up with the server's `cmd/ledger topup`.
+- **The simulator has no camera.** Type a wallet ID on the Send screen instead; scanning needs a real device in Expo Go.
 
 ## Layout
 
@@ -66,17 +67,17 @@ npx expo start                                   # then i / a, or open exp://127
 |---|---|
 | `src/app/` | Routes only. `_layout.tsx` guards screens with `Stack.Protected` |
 | `src/components/` | Generic, reusable UI (`Text`, `Button`, `Amount`, `TransactionRow`, …), exported from `index.ts` |
-| `src/features/<area>/` | Components specific to one area (`wallet/BalanceCard`, `cashback/CashbackBanner`, …) |
+| `src/features/<area>/` | Components specific to one area (`wallet/BalanceCard`, …) |
 | `src/lib/api.ts` | The only place that calls `fetch`: types mirroring the API, `ApiError`, request helpers |
 | `src/lib/cache.ts` | Server data shared between screens, by key; cleared on sign-in and sign-out |
-| `src/lib/useApi.ts` | Load/reload hook backed by the cache; `accounts.ts`, `transactions.ts` and `cashback.ts` build data hooks on it |
-| `src/lib/wallet.ts` | Puts the server's payment and redemption responses into the cache |
+| `src/lib/useApi.ts` | Load/reload hook backed by the cache; `accounts.ts` and `transactions.ts` build data hooks on it |
+| `src/lib/wallet.ts` | Puts the server's transfer responses into the cache |
+| `src/lib/payee.ts` | Wallet IDs: the QR payload (`cashback-wallet:<id>`), parsing scanned or typed ids, display format |
 | `src/lib/usePages.ts` | Cursor-paged lists: first page, `loadMore` for `onEndReached`, restart when the query changes |
 | `src/lib/session.ts` | Signed-in user: in memory + SecureStore |
 | `src/lib/format.ts` | Money formatting and exact money arithmetic |
 | `src/lib/locale.ts` | Device locale, region currency, 12/24-hour setting |
 | `src/theme/` | Colours, typography, spacing, radii. Use tokens; don't hardcode values |
-| `src/data/merchants.ts` | The merchant list. **Deliberately hardcoded in the app**; the server takes the merchant id and name from the payment request. The seed's payment history uses the same names |
 
 ## Money in the app
 
@@ -92,29 +93,29 @@ npx expo start                                   # then i / a, or open exp://127
 
 - The API sends timestamps as UTC ISO strings. Show them in the **device's** time zone with the helpers in `lib/transactions.ts` (`dayLabel`, `timeLabel`, `dateTimeLabel`); they use `Intl.DateTimeFormat` with the device locale and its 12/24-hour setting.
 - Hermes has no `Intl.RelativeTimeFormat`, so "Today"/"Yesterday" fall back to English. The rest of the UI is English too; real translation would cover both.
-- Day boundaries that matter for money (the cash back daily cap) are decided by the **server** in the campaign's time zone. The app only displays `resetAt`. Never compute limits from the device clock.
 
 ## Data loading
 
-- Screens get data from hooks built on `useApi` (`useAccounts`, `useRecentTransactions`, `useCampaign`) or, for lists, `usePages` (`useTransactionPages`, `useCashbackHistory`).
-- **`useApi` data is shared through `lib/cache.ts`**, by key (`ACCOUNTS_KEY`, `CAMPAIGN_KEY`, `RECENT_TRANSACTIONS_KEY` + count). Data loaded in the last 30 s (`FRESH_MS`) shows at once and isn't fetched again on mount, so Pay and Redeem open with the balance Home already has. `reload()` always fetches; `refresh()` fetches only stale or invalidated data.
-- **After moving money, write the server's response into the cache** (`recordPayment`, `recordRedemption` in `lib/wallet.ts`) and `invalidate` whatever the response doesn't state, rather than refetching everything. Only cache what the server said; never compute balances into it.
+- Screens get data from hooks built on `useApi` (`useAccounts`, `useRecentTransactions`) or, for lists, `usePages` (`useTransactionPages`).
+- **`useApi` data is shared through `lib/cache.ts`**, by key (`ACCOUNTS_KEY`, `RECENT_TRANSACTIONS_KEY` + count). Data loaded in the last 30 s (`FRESH_MS`) shows at once and isn't fetched again on mount, so Pay opens with the balance Home already has. `reload()` always fetches; `refresh()` fetches only stale or invalidated data.
+- **After moving money, write the server's response into the cache** (`recordTransfer` in `lib/wallet.ts`) and `invalidate` whatever the response doesn't state, rather than refetching everything. Only cache what the server said; never compute balances into it.
 - **Lists are paged by the server** (20 rows per page, `nextCursor`). Load more with `onEndReached` → `loadMore` and show `LoadMoreFooter`; after a failed page, wait for "Try again" instead of retrying on every scroll. **Filter and search on the server** (`kind`, `q` on `getTransactions`), never over the rows loaded so far: they're only part of the history. Debounce typed search (`useDebounced`).
 - `data` stays populated when a reload fails, so screens show stale data alongside the error instead of blanking.
 - State is only set in promise callbacks (the `react-hooks/set-state-in-effect` lint rule).
 - Home calls `refresh()` on its hooks on focus (`useFocusEffect`, skipping the first), so anything stale or invalidated is fetched when the user comes back. Do the same for any screen showing balances.
 - Paged lists (`usePages`) aren't cached; they load fresh on mount. If the cache outgrows this (more screens, mutations, offline), switch to a data-fetching library such as React Query rather than extending it.
 
-## Moving money (pay, redeem)
+## Moving money (send)
 
-- Every money-moving request sends an `Idempotency-Key`: a `Crypto.randomUUID()` per payment, kept in a `useRef` and **reused for retries of the same amount**, replaced when the amount changes.
-  - **Brief failures** (connection lost, `502`/`503`/`504`, `in_progress`) are retried automatically by `createPayment` and `redeemCashback` (`withRetry` in `api.ts`): same key, up to 3 attempts, exponential backoff with full jitter. Don't add retry loops in screens.
+- **Who to pay:** `scan` reads a QR code (`expo-camera`, QR only) or a typed wallet ID, then opens `pay` with `walletId`. `pay` looks the wallet up (`lookupUser`) and shows the owner's name before anything is sent. `my-qr` shows the user's own code and wallet ID.
+- **Never show or encode the user `id`**: it is the demo sign-in credential. Other users only ever see a name and a wallet ID (`Payee`). A saved session without `walletId` (from before wallet IDs) counts as signed out.
+- Every money-moving request sends an `Idempotency-Key`: a `Crypto.randomUUID()` per transfer, kept in a `useRef` and **reused for retries of the same amount**, replaced when the amount changes.
+  - **Brief failures** (connection lost, `502`/`503`/`504`, `in_progress`) are retried automatically by `createTransfer` (`withRetry` in `api.ts`): same key, up to 3 attempts, exponential backoff with full jitter. Don't add retry loops in screens.
   - **Unknown outcomes** after that (or `timeout`, which isn't retried automatically): keep the key and let the user retry. `payment-failed` passes it back to `pay` as the `key` param. Never tell the user no money moved: it may have. `request()` gives up after 15 s (`ApiError.code === 'timeout'`) so a stalled server can't leave "Processing…" up forever.
-  - **Definite declines** (`ApiError.code === 'insufficient_funds'`): drop the key; the next try is a new request.
+  - **Definite declines** (`insufficient_funds`, `recipient_not_found`, `self_transfer`, `unsupported_currency`): drop the key; the next try is a new request.
 - Branch on `ApiError.code`, never on the message text. Show `error.message` to the user; server messages are written for that.
 - The pre-checks in the app (over-balance hint, disabled buttons) are for the user's benefit only. The server enforces the real rules.
-- Success screens show the **server's** numbers (amount, cash back, date, reference), passed as route params. Don't recompute them in the app.
-- **Cash back can be pending.** When a campaign uses the server's Redis budget gate, `payment.cashback.status` is `pending`: earned, credited to the cash back balance within moments. The success screen says it's on its way, and `Account.pending` (cash back accounts only) shows it on the balance card. Never add pending to the balance in the app, and don't offer to redeem it: the server only redeems the credited balance. Home checks again once, shortly after it sees pending cash back. The `unavailable` reason means the payment went ahead without cash back (the server couldn't check the budget, or couldn't hold the award).
+- Success screens show the **server's** numbers (amount, recipient, date, reference), passed as route params. Don't recompute them in the app.
 
 ## Session and auth
 

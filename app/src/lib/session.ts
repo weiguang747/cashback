@@ -29,7 +29,10 @@ function restore(): User | null {
 
 function isUser(v: unknown): v is User {
   const u = v as User | null;
-  return typeof u?.id === 'string' && typeof u.email === 'string' && typeof u.name === 'string';
+  // A session saved before wallet IDs existed has none: treat it as signed out.
+  return (
+    typeof u?.id === 'string' && typeof u.email === 'string' && typeof u.name === 'string' && typeof u.walletId === 'string'
+  );
 }
 
 function save(user: User | null) {

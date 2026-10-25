@@ -1,7 +1,7 @@
 /**
  * Server data shared between screens, by key. A screen that needs data
  * another screen already loaded shows it at once instead of a spinner, and
- * the server's response to a payment or redemption updates every screen
+ * the server’s response to a transfer updates every screen
  * (see `wallet.ts`). Memory only; cleared on sign-in and sign-out.
  *
  * Everything here is a copy of what the server said. Never compute money

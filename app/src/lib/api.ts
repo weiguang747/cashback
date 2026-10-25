@@ -6,7 +6,8 @@ import { clearUser, getUser } from './session';
  */
 export const API_URL = process.env.EXPO_PUBLIC_API_URL ?? 'http://localhost:8080';
 
-export type User = { id: string; email: string; name: string };
+/** `walletId` is the public id others pay this user by (their QR code); `id` is the private sign-in id. */
+export type User = { id: string; email: string; name: string; walletId: string };
 export type SignInResponse = { user: User };
 
 /** Signs in with the email of an existing user. Demo only: there is no password. */
@@ -24,20 +25,18 @@ export type Money = {
   currency: string;
 };
 
-export type TransactionKind = 'in' | 'out' | 'cashback';
+export type TransactionKind = 'in' | 'out';
 
 export type Transaction = {
   id: string;
   name: string;
-  /** e.g. "Payment", "Received", "Bill" */
+  /** e.g. "Transfer", "Top up" */
   description: string;
   /** Negative for money out. */
   amount: Money;
   kind: TransactionKind;
   /** ISO 8601 timestamp in UTC; show it in the device's time zone. */
   createdAt: string;
-  /** Cash back this payment earned, if any. */
-  cashback?: Money;
 };
 
 /**
@@ -62,10 +61,8 @@ export function getTransactions(
 
 export type Account = {
   id: string;
-  kind: 'main' | 'cashback';
+  kind: 'main';
   balance: Money;
-  /** Cash back accounts only: earned but not yet in `balance` (credited shortly). Not redeemable yet. */
-  pending?: Money;
 };
 
 /** The signed-in user's accounts, main first. */
@@ -74,53 +71,24 @@ export async function getAccounts(opts: { signal?: AbortSignal } = {}): Promise<
   return data.accounts;
 }
 
-export type PaymentInput = { merchantId: string; merchantName: string; amount: Money };
-/** `unavailable`: the payment went ahead without cash back (the server couldn't check the budget, or couldn't hold the award). */
-export type CashbackReason = 'awarded' | 'below_minimum' | 'daily_cap_reached' | 'budget_exhausted' | 'unavailable';
-/** `pending`: earned, and on its way to the cash back balance. A replayed response can still say pending. */
-export type CashbackStatus = 'pending' | 'credited';
+/** Another user as the API shows them: a name and a wallet ID, never their private id. */
+export type Payee = { name: string; walletId: string };
 
-export type Payment = {
+/** Who owns this wallet ID; `recipient_not_found` (404) if no one. */
+export async function lookupUser(walletId: string, opts: { signal?: AbortSignal } = {}): Promise<Payee> {
+  const data = await request<{ user: Payee }>(`/v1/users/lookup${queryString({ walletId })}`, { signal: opts.signal });
+  return data.user;
+}
+
+export type TransferInput = { recipientWalletId: string; amount: Money };
+
+export type Transfer = {
+  /** The sender's side: money out, named after the recipient. */
   transaction: Transaction;
-  /** Main account balance after the payment. */
+  /** Main account balance after sending. */
   balance: Money;
-  /** Null when no cash back campaign was live. */
-  cashback: { amount: Money; reason: CashbackReason; status: CashbackStatus } | null;
+  recipient: Payee;
 };
-
-export type Campaign = {
-  id: string;
-  name: string;
-  status: 'active' | 'ended';
-  /** 500 = 5%. */
-  rateBps: number;
-  minSpend: Money;
-  dailyCap: Money;
-  /** What the signed-in user has earned today, against dailyCap. */
-  earnedToday: Money;
-  budgetRemaining: Money;
-  /** When the daily cap resets (ISO 8601, UTC). */
-  resetAt: string;
-};
-
-/** The live cash back campaign, the latest ended one, or null if there's never been one. */
-export async function getCampaign(opts: { signal?: AbortSignal } = {}): Promise<Campaign | null> {
-  const data = await request<{ campaign: Campaign | null }>('/v1/cashback/campaign', { signal: opts.signal });
-  return data.campaign;
-}
-
-export type CashbackHistory = {
-  /** The cash back balance: on the first page only, null on later pages. */
-  balance: Money | null;
-  transactions: Transaction[];
-  nextCursor: string | null;
-};
-
-/** One page of cash back activity, newest first, with the balance on the first page. */
-export function getCashbackHistory(opts: PageOptions = {}): Promise<CashbackHistory> {
-  const query = queryString({ limit: opts.limit, cursor: opts.cursor });
-  return request<CashbackHistory>(`/v1/cashback/history${query}`, { signal: opts.signal });
-}
 
 /** "?a=1&b=x" from the params that are set; "" when none are. */
 function queryString(params: Record<string, string | number | null | undefined>): string {
@@ -131,37 +99,15 @@ function queryString(params: Record<string, string | number | null | undefined>)
 }
 
 /**
- * Pays a merchant from the main account. `idempotencyKey` must be a fresh
- * UUID per payment, reused when retrying it: the server then returns the
- * first result instead of charging again.
+ * Sends money from the main account to another user. `idempotencyKey` must
+ * be a fresh UUID per transfer, reused when retrying it: the server then
+ * returns the first result instead of sending again.
  */
-export async function createPayment(input: PaymentInput, idempotencyKey: string): Promise<Payment> {
+export async function createTransfer(input: TransferInput, idempotencyKey: string): Promise<Transfer> {
   const data = await withRetry(() =>
-    post<{ payment: Payment }>('/v1/payments', input, { 'Idempotency-Key': idempotencyKey }),
+    post<{ transfer: Transfer }>('/v1/transfers', input, { 'Idempotency-Key': idempotencyKey }),
   );
-  return data.payment;
-}
-
-export type Redemption = {
-  /** The credit on the main account. */
-  transaction: Transaction;
-  /** Main account balance after redeeming. */
-  balance: Money;
-  /** Cash back left to redeem. */
-  cashbackBalance: Money;
-  /** Cash back earned but not yet credited; redeemable once it is. */
-  cashbackPending: Money;
-};
-
-/**
- * Moves `amount` of cash back to the main balance. Like payments, reuse the
- * idempotency key when retrying so cash back is never moved twice.
- */
-export async function redeemCashback(amount: Money, idempotencyKey: string): Promise<Redemption> {
-  const data = await withRetry(() =>
-    post<{ redemption: Redemption }>('/v1/cashback/redeem', { amount }, { 'Idempotency-Key': idempotencyKey }),
-  );
-  return data.redemption;
+  return data.transfer;
 }
 
 /**
@@ -235,7 +181,7 @@ function post<T>(path: string, body: unknown, headers: Record<string, string> = 
 
 /**
  * How long to wait for a response. Without a limit a stalled server leaves
- * "Processing…" on screen indefinitely. A timed-out payment may still
+ * "Processing…" on screen indefinitely. A timed-out transfer may still
  * complete on the server, so callers treat `timeout` as an unknown outcome
  * and retry with the same Idempotency-Key.
  */

@@ -28,31 +28,27 @@ type store interface {
 	ListAccounts(ctx context.Context, userID string) ([]db.ListAccountsRow, error)
 	ListTransactions(ctx context.Context, arg db.ListTransactionsParams) ([]db.ListTransactionsRow, error)
 	SearchTransactions(ctx context.Context, arg db.SearchTransactionsParams) ([]db.SearchTransactionsRow, error)
-	ListCashbackTransactions(ctx context.Context, arg db.ListCashbackTransactionsParams) ([]db.ListCashbackTransactionsRow, error)
-	GetUserAccount(ctx context.Context, arg db.GetUserAccountParams) (db.GetUserAccountRow, error)
-	GetCampaignStatus(ctx context.Context, arg db.GetCampaignStatusParams) (db.GetCampaignStatusRow, error)
 	GetMainAccount(ctx context.Context, arg db.GetMainAccountParams) (db.GetMainAccountRow, error)
-	Pay(ctx context.Context, p database.PayParams) (database.PayResult, error)
-	Redeem(ctx context.Context, p database.RedeemParams) (database.RedeemResult, error)
+	GetUserByWalletID(ctx context.Context, walletID string) (db.GetUserByWalletIDRow, error)
+	GetRecipient(ctx context.Context, arg db.GetRecipientParams) (db.GetRecipientRow, error)
+	Transfer(ctx context.Context, p database.TransferParams) (database.TransferResult, error)
 }
 
-// pgStore is the real store: the sqlc queries plus Pay and Redeem, which
-// need their own database transactions.
+// pgStore is the real store: the sqlc queries plus Transfer, which needs
+// its own database transaction.
 type pgStore struct {
 	*db.Queries
 	pool *pgxpool.Pool
-	// money limits how many Pay and Redeem transactions hold a pool
-	// connection at once. Awarding payments queue on the campaign row lock;
-	// without a limit they hold every connection while they wait, and reads
-	// like /v1/accounts wait behind them. Extra ones wait here instead,
-	// without a connection.
+	// money limits how many transfers hold a pool connection at once.
+	// Transfers to or from a busy account queue on its row lock; without a
+	// limit they could hold every connection while they wait, and reads
+	// like /v1/accounts would wait behind them. Extra ones wait here
+	// instead, without a connection.
 	money slots
-	// gate is the Redis budget gate for campaigns that use it.
-	gate *database.CashbackGate
 }
 
-func newPgStore(pool *pgxpool.Pool, gate *database.CashbackGate) pgStore {
-	return pgStore{Queries: db.New(pool), pool: pool, money: newSlots(moneySlots(pool.Config().MaxConns)), gate: gate}
+func newPgStore(pool *pgxpool.Pool) pgStore {
+	return pgStore{Queries: db.New(pool), pool: pool, money: newSlots(moneySlots(pool.Config().MaxConns))}
 }
 
 // moneySlots leaves at least half the pool to everything else.
@@ -86,21 +82,12 @@ func (f freshPlans) QueryRow(ctx context.Context, sql string, args ...any) pgx.R
 	return f.pool.QueryRow(ctx, sql, append([]any{pgx.QueryExecModeExec}, args...)...)
 }
 
-func (s pgStore) Pay(ctx context.Context, p database.PayParams) (database.PayResult, error) {
+func (s pgStore) Transfer(ctx context.Context, p database.TransferParams) (database.TransferResult, error) {
 	if err := s.money.acquire(ctx); err != nil {
-		return database.PayResult{}, err
+		return database.TransferResult{}, err
 	}
 	defer s.money.release()
-	p.Gate = s.gate
-	return database.Pay(ctx, s.pool, p)
-}
-
-func (s pgStore) Redeem(ctx context.Context, p database.RedeemParams) (database.RedeemResult, error) {
-	if err := s.money.acquire(ctx); err != nil {
-		return database.RedeemResult{}, err
-	}
-	defer s.money.release()
-	return database.Redeem(ctx, s.pool, p)
+	return database.Transfer(ctx, s.pool, p)
 }
 
 // slots is a counting semaphore whose wait ends with the request.
@@ -129,10 +116,8 @@ type transaction struct {
 	Name        string      `json:"name"`
 	Description string      `json:"description"`
 	Amount      money.Money `json:"amount"` // {"value":"-35000.00","currency":"IDR"}; negative = money out
-	Kind        string      `json:"kind"`   // "in", "out" or "cashback"
+	Kind        string      `json:"kind"`   // "in" or "out"
 	CreatedAt   time.Time   `json:"createdAt"`
-	// Cash back this payment earned; omitted when none.
-	Cashback *money.Money `json:"cashback,omitempty"`
 }
 
 type transactionsResponse struct {
@@ -146,7 +131,7 @@ const maxSearchLen = 100
 
 // listTransactions returns one page of the signed-in user's main-account
 // transactions, newest first. Query params, all optional: limit and cursor
-// (see paging.go), kind ("in", "out" or "cashback") and q (case-insensitive
+// (see paging.go), kind ("in" or "out") and q (case-insensitive
 // text in the name).
 func listTransactions(s store) gin.HandlerFunc {
 	return func(c *gin.Context) {
@@ -158,8 +143,8 @@ func listTransactions(s store) gin.HandlerFunc {
 			UserID: currentUser(c).ID, Limit: p.limit, BeforeCreatedAt: p.beforeCreatedAt, BeforeID: p.beforeID,
 		}
 		if k := c.Query("kind"); k != "" {
-			if k != "in" && k != "out" && k != "cashback" {
-				httpx.Error(c, http.StatusBadRequest, "kind must be in, out or cashback")
+			if k != "in" && k != "out" {
+				httpx.Error(c, http.StatusBadRequest, "kind must be in or out")
 				return
 			}
 			params.Kind = &k
@@ -193,11 +178,7 @@ func listTransactions(s store) gin.HandlerFunc {
 
 		txns := make([]transaction, 0, len(rows))
 		for _, r := range rows {
-			t := toTransaction(txRow{r.ID, r.Name, r.Description, r.Kind, r.AmountMinor, r.Currency, r.MinorUnit, r.CreatedAt})
-			if r.CashbackMinor != nil {
-				t.Cashback = &money.Money{Minor: *r.CashbackMinor, Currency: r.Currency, Exponent: int(r.MinorUnit)}
-			}
-			txns = append(txns, t)
+			txns = append(txns, toTransaction(txRow(r)))
 		}
 		c.JSON(http.StatusOK, transactionsResponse{Transactions: txns, NextCursor: next})
 	}

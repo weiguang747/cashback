@@ -10,11 +10,36 @@ import (
 	"time"
 )
 
+const addToBalance = `-- name: AddToBalance :one
+UPDATE accounts SET balance_minor = balance_minor + $1
+WHERE id = $2
+RETURNING balance_minor, now()::timestamptz AS at
+`
+
+type AddToBalanceParams struct {
+	DeltaMinor int64
+	ID         string
+}
+
+type AddToBalanceRow struct {
+	BalanceMinor int64
+	At           time.Time
+}
+
+// Unconditional change, for credits and for the master account (the only
+// one allowed below zero; accounts_balance_check still guards the rest).
+func (q *Queries) AddToBalance(ctx context.Context, arg AddToBalanceParams) (AddToBalanceRow, error) {
+	row := q.db.QueryRow(ctx, addToBalance, arg.DeltaMinor, arg.ID)
+	var i AddToBalanceRow
+	err := row.Scan(&i.BalanceMinor, &i.At)
+	return i, err
+}
+
 const debitAccount = `-- name: DebitAccount :one
 UPDATE accounts
 SET balance_minor = balance_minor - $1
 WHERE id = $2 AND balance_minor >= $1
-RETURNING balance_minor, now()::timestamptz AS debited_at
+RETURNING balance_minor, now()::timestamptz AS at
 `
 
 type DebitAccountParams struct {
@@ -24,17 +49,17 @@ type DebitAccountParams struct {
 
 type DebitAccountRow struct {
 	BalanceMinor int64
-	DebitedAt    time.Time
+	At           time.Time
 }
 
 // The overdraft guard. Matches no row when the balance is too low, and the
 // row lock it takes makes concurrent debits of one account run in turn.
-// debited_at is the database's clock (the transaction's start), so every
-// server agrees on when a payment happened and on its campaign day.
+// at is the database's clock (the transaction's start), so every server
+// agrees on when money moved.
 func (q *Queries) DebitAccount(ctx context.Context, arg DebitAccountParams) (DebitAccountRow, error) {
 	row := q.db.QueryRow(ctx, debitAccount, arg.AmountMinor, arg.ID)
 	var i DebitAccountRow
-	err := row.Scan(&i.BalanceMinor, &i.DebitedAt)
+	err := row.Scan(&i.BalanceMinor, &i.At)
 	return i, err
 }
 
@@ -80,14 +105,45 @@ func (q *Queries) GetMainAccount(ctx context.Context, arg GetMainAccountParams) 
 	return i, err
 }
 
+const getRecipient = `-- name: GetRecipient :one
+SELECT u.id AS user_id, u.name, u.wallet_id, a.id AS account_id
+FROM users u
+LEFT JOIN accounts a ON a.user_id = u.id AND a.kind = 'main' AND a.currency = $1
+WHERE u.wallet_id = $2
+`
+
+type GetRecipientParams struct {
+	Currency string
+	WalletID string
+}
+
+type GetRecipientRow struct {
+	UserID    string
+	Name      string
+	WalletID  string
+	AccountID *string
+}
+
+// The user with this wallet id and their main account in the currency
+// (NULL if they have none).
+func (q *Queries) GetRecipient(ctx context.Context, arg GetRecipientParams) (GetRecipientRow, error) {
+	row := q.db.QueryRow(ctx, getRecipient, arg.Currency, arg.WalletID)
+	var i GetRecipientRow
+	err := row.Scan(
+		&i.UserID,
+		&i.Name,
+		&i.WalletID,
+		&i.AccountID,
+	)
+	return i, err
+}
+
 const listAccounts = `-- name: ListAccounts :many
-SELECT a.id, a.kind, a.currency, c.minor_unit, a.balance_minor,
-       (SELECT COALESCE(SUM(p.amount_minor), 0) FROM cashback_pending p WHERE p.cashback_account_id = a.id)::bigint
-           AS pending_minor
+SELECT a.id, a.kind, a.currency, c.minor_unit, a.balance_minor
 FROM accounts a
 JOIN currencies c ON c.code = a.currency
 WHERE a.user_id = $1::uuid
-ORDER BY a.kind = 'main' DESC, a.currency
+ORDER BY a.currency
 `
 
 type ListAccountsRow struct {
@@ -96,11 +152,9 @@ type ListAccountsRow struct {
 	Currency     string
 	MinorUnit    int16
 	BalanceMinor int64
-	PendingMinor int64
 }
 
-// One user's accounts, main first, with the cash back reserved for each
-// but not yet credited (always 0 for a main account).
+// One user's accounts (main accounts only: users own no other kind).
 func (q *Queries) ListAccounts(ctx context.Context, userID string) ([]ListAccountsRow, error) {
 	rows, err := q.db.Query(ctx, listAccounts, userID)
 	if err != nil {
@@ -116,7 +170,6 @@ func (q *Queries) ListAccounts(ctx context.Context, userID string) ([]ListAccoun
 			&i.Currency,
 			&i.MinorUnit,
 			&i.BalanceMinor,
-			&i.PendingMinor,
 		); err != nil {
 			return nil, err
 		}
@@ -126,75 +179,6 @@ func (q *Queries) ListAccounts(ctx context.Context, userID string) ([]ListAccoun
 		return nil, err
 	}
 	return items, nil
-}
-
-const lockUserAccounts = `-- name: LockUserAccounts :many
-SELECT a.id, a.kind, a.balance_minor, c.minor_unit,
-       (SELECT COALESCE(SUM(p.amount_minor), 0) FROM cashback_pending p WHERE p.cashback_account_id = a.id)::bigint
-           AS pending_minor
-FROM accounts a
-JOIN currencies c ON c.code = a.currency
-WHERE a.user_id = $1::uuid AND a.currency = $2 AND a.kind IN ('main', 'cashback')
-ORDER BY a.kind = 'main' DESC
-FOR UPDATE OF a
-`
-
-type LockUserAccountsParams struct {
-	UserID   string
-	Currency string
-}
-
-type LockUserAccountsRow struct {
-	ID           string
-	Kind         string
-	BalanceMinor int64
-	MinorUnit    int16
-	PendingMinor int64
-}
-
-// A user's main and cash back accounts in one currency, locked in the
-// money lock order: main first, then cash back. Rows are locked after the
-// sort, so the ORDER BY is the lock order.
-//
-// pending_minor is only shown to the user. It isn't locked: if this waited
-// for the worker to credit an award, the award can be in both the balance
-// and pending for this one response.
-func (q *Queries) LockUserAccounts(ctx context.Context, arg LockUserAccountsParams) ([]LockUserAccountsRow, error) {
-	rows, err := q.db.Query(ctx, lockUserAccounts, arg.UserID, arg.Currency)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []LockUserAccountsRow
-	for rows.Next() {
-		var i LockUserAccountsRow
-		if err := rows.Scan(
-			&i.ID,
-			&i.Kind,
-			&i.BalanceMinor,
-			&i.MinorUnit,
-			&i.PendingMinor,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const pendingForAccount = `-- name: PendingForAccount :one
-SELECT COALESCE(SUM(amount_minor), 0)::bigint FROM cashback_pending WHERE cashback_account_id = $1
-`
-
-// Cash back reserved for a cash back account but not yet credited.
-func (q *Queries) PendingForAccount(ctx context.Context, cashbackAccountID string) (int64, error) {
-	row := q.db.QueryRow(ctx, pendingForAccount, cashbackAccountID)
-	var column_1 int64
-	err := row.Scan(&column_1)
-	return column_1, err
 }
 
 const reconcileAccounts = `-- name: ReconcileAccounts :many
@@ -240,7 +224,8 @@ WHERE accounts.id = $1
 `
 
 // Sets the stored balance to the sum of the account's transactions. For
-// seeding only; payments must update the balance with each insert.
+// test cleanup and repairs only; money operations must update the balance
+// with each insert.
 func (q *Queries) SyncAccountBalance(ctx context.Context, accountID string) error {
 	_, err := q.db.Exec(ctx, syncAccountBalance, accountID)
 	return err
@@ -261,6 +246,21 @@ type UpsertAccountParams struct {
 
 func (q *Queries) UpsertAccount(ctx context.Context, arg UpsertAccountParams) (string, error) {
 	row := q.db.QueryRow(ctx, upsertAccount, arg.UserID, arg.Kind, arg.Currency)
+	var id string
+	err := row.Scan(&id)
+	return id, err
+}
+
+const upsertMasterAccount = `-- name: UpsertMasterAccount :one
+INSERT INTO accounts (kind, currency) VALUES ('master', $1)
+ON CONFLICT (currency) WHERE kind = 'master' DO UPDATE SET kind = EXCLUDED.kind
+RETURNING id
+`
+
+// The currency's master account, created on first use. All money enters
+// and leaves the system through it.
+func (q *Queries) UpsertMasterAccount(ctx context.Context, currency string) (string, error) {
+	row := q.db.QueryRow(ctx, upsertMasterAccount, currency)
 	var id string
 	err := row.Scan(&id)
 	return id, err

@@ -52,7 +52,7 @@ func signIn(s store) gin.HandlerFunc {
 		}
 		logx.From(ctx).Info("signed in", "user_id", row.ID)
 
-		c.JSON(http.StatusOK, signInResponse{User: user{ID: row.ID, Email: row.Email, Name: row.Name}})
+		c.JSON(http.StatusOK, signInResponse{User: user{ID: row.ID, Email: row.Email, Name: row.Name, WalletID: row.WalletID}})
 	}
 }
 

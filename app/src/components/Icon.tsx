@@ -87,6 +87,33 @@ const glyphs = {
       <Path d="M7 15h3" />
     </>
   ),
+  scan: (
+    <>
+      <Path d="M3 7V5a2 2 0 0 1 2-2h2" />
+      <Path d="M17 3h2a2 2 0 0 1 2 2v2" />
+      <Path d="M21 17v2a2 2 0 0 1-2 2h-2" />
+      <Path d="M7 21H5a2 2 0 0 1-2-2v-2" />
+      <Path d="M7 12h10" />
+    </>
+  ),
+  qr: (
+    <>
+      <Rect x={3} y={3} width={7} height={7} rx={1} />
+      <Rect x={14} y={3} width={7} height={7} rx={1} />
+      <Rect x={3} y={14} width={7} height={7} rx={1} />
+      <Path d="M14 14h3v3h-3z" />
+      <Path d="M21 14v.01" />
+      <Path d="M21 21h-4" />
+      <Path d="M14 21v-1" />
+    </>
+  ),
+  share: (
+    <>
+      <Path d="M12 3v12" />
+      <Path d="m8 7 4-4 4 4" />
+      <Path d="M5 13v6a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-6" />
+    </>
+  ),
   spinner: <Path d="M21 12a9 9 0 1 1-6.2-8.56" />,
 } as const;
 

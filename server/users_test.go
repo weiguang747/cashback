@@ -125,14 +125,13 @@ func TestListAccounts(t *testing.T) {
 		t.Fatalf("status = %d, body = %s", w.Code, w.Body)
 	}
 	want := `{"accounts":[` +
-		`{"id":"acc-main","kind":"main","balance":{"value":"12450000.00","currency":"IDR"}},` +
-		`{"id":"acc-cb","kind":"cashback","balance":{"value":"0.00","currency":"IDR"},"pending":{"value":"0.00","currency":"IDR"}}]}`
+		`{"id":"acc-main","kind":"main","balance":{"value":"12450000.00","currency":"IDR"}}]}`
 	if got := w.Body.String(); got != want {
 		t.Errorf("body = %s\nwant   %s", got, want)
 	}
 
 	// A user without accounts gets an empty list, not null.
-	if body := get(router, "/v1/accounts", sarahID).Body.String(); body != `{"accounts":[]}` {
-		t.Errorf("sarah body = %s, want empty list", body)
+	if body := get(router, "/v1/accounts", budiID).Body.String(); body != `{"accounts":[]}` {
+		t.Errorf("budi body = %s, want empty list", body)
 	}
 }

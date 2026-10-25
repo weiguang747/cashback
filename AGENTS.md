@@ -1,4 +1,4 @@
-Cashback wallet: a demo payment app with campaign-based cash back, for Indonesian rupiah users first. Two projects share this repo:
+Cashback wallet: a demo wallet where users send money to each other by QR code or wallet ID, on a double-entry ledger, for Indonesian rupiah users first. (The name is historical: campaign cash back was removed.) Two projects share this repo:
 
 | Folder | What | Read first |
 |---|---|---|
@@ -15,7 +15,7 @@ DATABASE_URL='postgres://cashback:cashback@localhost:5432/cashback?sslmode=disab
 cd ../app && npx expo start                        # Metro :8081, open in Expo Go
 ```
 
-Launch a cash back campaign with `server/cmd/campaign` (see `server/AGENTS.md`); without one, payments earn nothing.
+Money enters and leaves the system only through the master account: top a user up with `server/cmd/ledger topup` (see `server/AGENTS.md`).
 
 ## The contract between app and server
 
@@ -23,11 +23,12 @@ Change both sides together when you change any of these, and keep `app/src/lib/a
 
 - **Base path `/v1`.** It may change freely while the app is unreleased; after release, breaking changes need `/v2`.
 - **Money is `{"value": "<decimal string>", "currency": "<ISO 4217>"}`**, never a JSON number. The server stores integers of the minor unit; the app does exact arithmetic on the string (BigInt) and formats with the device locale.
-- **Times are RFC 3339 in UTC.** The server decides anything per-day (in the campaign's time zone); the app only displays.
+- **Times are RFC 3339 in UTC.** The app only displays them, in the device's time zone.
 - **Errors are `{"error": "...", "code": "..."}`.** The app branches on `code` and shows `error` to the user.
 - **Auth is demo-only:** `X-User-ID` header after sign-in. Real auth will replace `requireUser` on the server and `request()` in the app.
-- **Money-moving requests** (`POST /v1/payments`, `POST /v1/cashback/redeem`) require an `Idempotency-Key`. The app reuses it for retries; the server guarantees at most one effect per key (Redis, plus a unique key in Postgres).
-- **The server is the authority** on balances, limits and cash back. App-side checks are user hints only.
+- **Users are paid by wallet ID**, a public 10-digit string (`walletId` on the user; a QR code encodes it as `cashback-wallet:<id>`). Never put the user `id` in a QR code or show it to other users: it is the demo credential.
+- **Money-moving requests** (`POST /v1/transfers`) require an `Idempotency-Key`. The app reuses it for retries; the server guarantees at most one effect per key (Redis, plus a unique key in Postgres).
+- **The server is the authority** on balances and who can be paid. App-side checks are user hints only.
 
 ## Repo conventions
 

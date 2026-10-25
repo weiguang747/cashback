@@ -1,10 +1,8 @@
 import { router, useLocalSearchParams } from 'expo-router';
 import { StyleSheet, View } from 'react-native';
 
-import { Amount, Button, DetailList, ResultHero, Screen, Text } from '@/components';
-import { CashbackEarnedCard } from '@/features/cashback/CashbackEarnedCard';
-import type { CashbackReason, CashbackStatus } from '@/lib/api';
-import { isZeroMoney } from '@/lib/format';
+import { Amount, Button, DetailList, ResultHero, Screen } from '@/components';
+import { formatWalletId } from '@/lib/payee';
 import { dateTimeLabel } from '@/lib/transactions';
 import { colors, spacing } from '@/theme';
 
@@ -12,53 +10,35 @@ export default function PaymentSuccessScreen() {
   const {
     amount,
     currency,
-    merchantName = '',
+    recipientName = '',
+    recipientWalletId = '',
     transactionId = '',
     createdAt,
-    cashbackAmount,
-    cashbackReason,
-    cashbackStatus,
   } = useLocalSearchParams<{
     amount: string;
     currency: string;
-    merchantName?: string;
+    recipientName?: string;
+    recipientWalletId?: string;
     transactionId?: string;
     createdAt?: string;
-    /** Set when a cash back campaign was live for the payment. */
-    cashbackAmount?: string;
-    cashbackReason?: CashbackReason;
-    cashbackStatus?: CashbackStatus;
   }>();
-  const earned = cashbackAmount ? { value: cashbackAmount, currency } : null;
-  const noCashbackNote = earned && isZeroMoney(earned) ? NO_CASHBACK[cashbackReason ?? 'below_minimum'] : null;
 
   return (
     <Screen>
       <ResultHero
         status="success"
-        title="Payment successful"
+        title="Money sent"
         figure={<Amount money={{ value: amount, currency }} size="md" currencyColor={colors.textMuted} />}
-        message="Your payment has been sent."
+        message={`${recipientName} has received your money.`}
       />
 
       <View style={styles.bottom}>
-        {earned && !isZeroMoney(earned) ? (
-          <CashbackEarnedCard
-            amount={earned}
-            pending={cashbackStatus === 'pending'}
-            onPress={() => router.push('/cashback')}
-          />
-        ) : null}
-        {noCashbackNote ? (
-          <Text variant="caption" color="textMuted" align="center">
-            {noCashbackNote}
-          </Text>
-        ) : null}
         <DetailList
           items={[
-            { label: 'Paid to', value: merchantName },
+            { label: 'Sent to', value: recipientName },
+            { label: 'Wallet ID', value: formatWalletId(recipientWalletId), numeric: true },
             { label: 'Date', value: createdAt ? dateTimeLabel(new Date(createdAt)) : '' },
-            { label: 'Paid from', value: 'Main balance' },
+            { label: 'Sent from', value: 'Main balance' },
             { label: 'Reference', value: transactionId.slice(0, 8).toUpperCase(), numeric: true },
           ]}
         />
@@ -67,15 +47,6 @@ export default function PaymentSuccessScreen() {
     </Screen>
   );
 }
-
-// Why a payment during a campaign earned nothing.
-const NO_CASHBACK: Record<CashbackReason, string> = {
-  awarded: '',
-  below_minimum: 'This payment was below the minimum for cash back.',
-  daily_cap_reached: 'You’ve reached today’s cash back limit. Earn again tomorrow.',
-  budget_exhausted: 'The cash back campaign has ended: its budget is fully claimed.',
-  unavailable: 'We couldn’t add cash back to this payment. Your payment went through as normal.',
-};
 
 const styles = StyleSheet.create({
   bottom: { gap: spacing.md },

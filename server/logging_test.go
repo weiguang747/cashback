@@ -100,22 +100,20 @@ func TestLogsDoNotLeakCredentialsOrEmail(t *testing.T) {
 func TestMoneyEventsAreLogged(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	logs := captureLogs(t)
-	s := demoStore(0)
-	s.campaign = launchCampaign()
-	router := testRouter(s)
+	router := testRouter(demoStore(0))
 
-	pay(router, andiID, "key-00000001", kopi)
-	pay(router, andiID, "key-00000001", kopi) // Redis replay
-	pay(router, andiID, "key-00000002", strings.Replace(kopi, `"35000"`, `"99999999"`, 1))
+	send(router, andiID, "key-00000001", toSarah)
+	send(router, andiID, "key-00000001", toSarah) // Redis replay
+	send(router, andiID, "key-00000002", strings.Replace(toSarah, `"35000"`, `"99999999"`, 1))
 
 	out := logs.String()
 	for _, want := range []string{
-		`"msg":"payment completed"`, `"transaction_id":"pay-key-00000001"`, `"cashback_minor":175000`,
+		`"msg":"transfer completed"`, `"transaction_id":"transfer-key-00000001"`,
 		// The completion event itself carries the key, not just the access log.
-		`"idempotency_key":"key-00000001","merchant_id":"kopi-senja"`,
+		`"idempotency_key":"key-00000001","recipient_id":"` + sarahID + `"`,
 		`"msg":"idempotent replay"`, `"source":"redis"`,
-		`"msg":"payment declined"`, `"reason":"insufficient_funds"`,
-		`"idempotency_key":"key-00000001"`, `"merchant_id":"kopi-senja"`,
+		`"msg":"transfer declined"`, `"reason":"insufficient_funds"`,
+		`"idempotency_key":"key-00000002"`,
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("logs missing %s:\n%s", want, out)
@@ -166,7 +164,7 @@ func TestClientCancelIsNotAServerError(t *testing.T) {
 		setup func(*fakeStore, *fakeIdem)
 		msg   string
 	}{
-		{"payment fails mid-flight", func(s *fakeStore, _ *fakeIdem) { s.payErr = context.Canceled },
+		{"transfer fails mid-flight", func(s *fakeStore, _ *fakeIdem) { s.transferErr = context.Canceled },
 			"request failed; idempotency key released for retry"},
 		{"idempotency lock fails", func(_ *fakeStore, i *fakeIdem) { i.err = context.Canceled },
 			"idempotency lock abandoned"},
@@ -177,7 +175,7 @@ func TestClientCancelIsNotAServerError(t *testing.T) {
 			s, idem := demoStore(0), newFakeIdem()
 			tt.setup(&s, idem)
 			w := httptest.NewRecorder()
-			setupRouter(s, idem).ServeHTTP(w, canceled("/v1/payments", kopi))
+			setupRouter(s, idem).ServeHTTP(w, canceled("/v1/transfers", toSarah))
 
 			if w.Code != httpx.StatusClientClosedRequest {
 				t.Errorf("status = %d, want %d", w.Code, httpx.StatusClientClosedRequest)
@@ -200,8 +198,8 @@ func TestClientCancelIsNotAServerError(t *testing.T) {
 	t.Run("real failure is still an error", func(t *testing.T) {
 		logs := captureLogs(t)
 		s := demoStore(0)
-		s.payErr = errors.New("connection reset")
-		w := pay(testRouter(s), andiID, "key-00000001", kopi)
+		s.transferErr = errors.New("connection reset")
+		w := send(testRouter(s), andiID, "key-00000001", toSarah)
 		if w.Code != http.StatusInternalServerError || !strings.Contains(logs.String(), `"level":"ERROR"`) {
 			t.Errorf("got %d, want 500 logged at error:\n%s", w.Code, logs)
 		}
@@ -231,10 +229,10 @@ func TestTimedOutRequestIsRetryable(t *testing.T) {
 		path   string
 		msg    string
 	}{
-		{"payment times out", func(s *fakeStore, _ *fakeIdem) { s.payErr = context.DeadlineExceeded },
-			http.MethodPost, "/v1/payments", "request failed; idempotency key released for retry"},
+		{"transfer times out", func(s *fakeStore, _ *fakeIdem) { s.transferErr = context.DeadlineExceeded },
+			http.MethodPost, "/v1/transfers", "request failed; idempotency key released for retry"},
 		{"idempotency lock times out", func(_ *fakeStore, i *fakeIdem) { i.err = context.DeadlineExceeded },
-			http.MethodPost, "/v1/payments", "idempotency lock abandoned"},
+			http.MethodPost, "/v1/transfers", "idempotency lock abandoned"},
 		{"read times out", func(*fakeStore, *fakeIdem) {},
 			http.MethodGet, "/v1/transactions", "list transactions failed"},
 	}
@@ -248,7 +246,7 @@ func TestTimedOutRequestIsRetryable(t *testing.T) {
 				st = failingTransactions{s, context.DeadlineExceeded}
 			}
 			w := httptest.NewRecorder()
-			setupRouter(st, idem).ServeHTTP(w, expired(tt.method, tt.path, kopi))
+			setupRouter(st, idem).ServeHTTP(w, expired(tt.method, tt.path, toSarah))
 
 			if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), `"code":"timeout"`) {
 				t.Errorf("got %d %s, want 503 timeout", w.Code, w.Body)

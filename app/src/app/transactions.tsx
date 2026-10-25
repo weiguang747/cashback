@@ -13,7 +13,6 @@ const FILTERS: { id: Filter; label: string }[] = [
   { id: 'all', label: 'All' },
   { id: 'in', label: 'Money in' },
   { id: 'out', label: 'Money out' },
-  { id: 'cashback', label: 'Cash back' },
 ];
 
 /** Wait this long after the last keystroke before searching. */

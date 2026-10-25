@@ -17,57 +17,23 @@ type Account struct {
 	CreatedAt    time.Time
 }
 
-type Campaign struct {
-	ID                  string
-	Name                string
-	AccountID           string
-	Currency            string
-	RateBps             int32
-	MinSpendMinor       int64
-	DailyCapMinor       int64
-	AwardIncrementMinor int64
-	BudgetMinor         int64
-	Timezone            string
-	StartsAt            time.Time
-	EndsAt              *time.Time
-	CreatedAt           time.Time
-	BudgetGate          string
-	GateDegradedAt      *time.Time
-}
-
-type CashbackAward struct {
-	ID                   string
-	CampaignID           string
-	UserID               string
-	PaymentTransactionID string
-	DebitTransactionID   string
-	CreditTransactionID  string
-	AmountMinor          int64
-	CampaignDay          time.Time
-	CreatedAt            time.Time
-}
-
-type CashbackPending struct {
-	PaymentTransactionID string
-	CampaignID           string
-	UserID               string
-	CashbackAccountID    string
-	Currency             string
-	AmountMinor          int64
-	CampaignDay          time.Time
-	CreditDescription    string
-	CreatedAt            time.Time
-	Attempts             int32
-	FailedAt             *time.Time
-}
-
 type Currency struct {
 	Code      string
 	MinorUnit int16
 }
 
+type JournalEntry struct {
+	ID          string
+	Kind        string
+	Currency    string
+	AmountMinor int64
+	InitiatedBy *string
+	CreatedAt   time.Time
+}
+
 type Transaction struct {
 	ID             string
+	EntryID        string
 	AccountID      string
 	Name           string
 	Description    string
@@ -82,5 +48,6 @@ type User struct {
 	ID        string
 	Email     string
 	Name      string
+	WalletID  string
 	CreatedAt time.Time
 }

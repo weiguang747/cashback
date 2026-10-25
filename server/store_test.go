@@ -12,7 +12,6 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5"
 
-	"cashback/server/internal/cashback"
 	"cashback/server/internal/database"
 	"cashback/server/internal/db"
 	"cashback/server/internal/idempotency"
@@ -21,6 +20,11 @@ import (
 const (
 	andiID  = "11111111-1111-4111-8111-111111111111"
 	sarahID = "22222222-2222-4222-8222-222222222222"
+	budiID  = "44444444-4444-4444-8444-444444444444"
+
+	andiWallet  = "8100000001"
+	sarahWallet = "8100000002"
+	budiWallet  = "8100000003"
 )
 
 var wib = time.FixedZone("WIB", 7*60*60)
@@ -28,20 +32,17 @@ var wib = time.FixedZone("WIB", 7*60*60)
 // fakeStore serves fixed rows the way the real queries do: per user,
 // newest first, and pgx.ErrNoRows for unknown users.
 type fakeStore struct {
-	users    []db.GetUserRow
-	accounts map[string][]db.ListAccountsRow     // by user id
-	txns     map[string][]db.ListTransactionsRow // by user id
-	err      error
-	payErr   error                                           // returned by Pay when set
-	paid     map[string]db.GetTransactionByIdempotencyKeyRow // by idempotency key
-	// Cash back: the campaign the user sees, their cash back account rows,
-	// and what Pay reports earning (5% when a campaign is set).
-	campaign     *db.GetCampaignStatusRow
-	cashbackTxns map[string][]db.ListCashbackTransactionsRow // by user id
-	// gate is how Pay reports cash back: "" (credited under the campaign
-	// lock), "redis" (pending, credited by the worker later) or "down"
-	// (the gate failed, so nothing was earned: unavailable).
-	gate string
+	users       []db.GetUserRow
+	accounts    map[string][]db.ListAccountsRow     // by user id
+	txns        map[string][]db.ListTransactionsRow // by user id
+	err         error
+	transferErr error                   // returned by Transfer when set
+	sent        map[string]sentTransfer // by idempotency key
+}
+
+type sentTransfer struct {
+	row       db.InsertPostingRow
+	recipient string // account id
 }
 
 func (f fakeStore) GetUser(_ context.Context, id string) (db.GetUserRow, error) {
@@ -117,39 +118,28 @@ func (f fakeStore) GetMainAccount(_ context.Context, arg db.GetMainAccountParams
 	return db.GetMainAccountRow{}, pgx.ErrNoRows
 }
 
-func (f fakeStore) GetUserAccount(_ context.Context, arg db.GetUserAccountParams) (db.GetUserAccountRow, error) {
+func (f fakeStore) GetUserByWalletID(_ context.Context, walletID string) (db.GetUserByWalletIDRow, error) {
 	if f.err != nil {
-		return db.GetUserAccountRow{}, f.err
+		return db.GetUserByWalletIDRow{}, f.err
 	}
-	for _, a := range f.accounts[arg.UserID] {
-		if a.Kind == arg.Kind && a.Currency == arg.Currency {
-			return db.GetUserAccountRow{ID: a.ID, BalanceMinor: a.BalanceMinor, MinorUnit: a.MinorUnit}, nil
+	for _, u := range f.users {
+		if u.WalletID == walletID {
+			return db.GetUserByWalletIDRow{ID: u.ID, Name: u.Name, WalletID: u.WalletID}, nil
 		}
 	}
-	return db.GetUserAccountRow{}, pgx.ErrNoRows
+	return db.GetUserByWalletIDRow{}, pgx.ErrNoRows
 }
 
-func (f fakeStore) GetCampaignStatus(_ context.Context, arg db.GetCampaignStatusParams) (db.GetCampaignStatusRow, error) {
-	if f.err != nil {
-		return db.GetCampaignStatusRow{}, f.err
+func (f fakeStore) GetRecipient(ctx context.Context, arg db.GetRecipientParams) (db.GetRecipientRow, error) {
+	u, err := f.GetUserByWalletID(ctx, arg.WalletID)
+	if err != nil {
+		return db.GetRecipientRow{}, err
 	}
-	if f.campaign == nil || f.campaign.Currency != arg.Currency {
-		return db.GetCampaignStatusRow{}, pgx.ErrNoRows
+	r := db.GetRecipientRow{UserID: u.ID, Name: u.Name, WalletID: u.WalletID}
+	if a, err := f.GetMainAccount(ctx, db.GetMainAccountParams{UserID: u.ID, Currency: arg.Currency}); err == nil {
+		r.AccountID = &a.ID
 	}
-	return *f.campaign, nil
-}
-
-func (f fakeStore) ListCashbackTransactions(_ context.Context, arg db.ListCashbackTransactionsParams) ([]db.ListCashbackTransactionsRow, error) {
-	if f.err != nil {
-		return nil, f.err
-	}
-	var out []db.ListCashbackTransactionsRow
-	for _, r := range f.cashbackTxns[arg.UserID] {
-		if beforeCursor(r.CreatedAt, r.ID, arg.BeforeCreatedAt, arg.BeforeID) {
-			out = append(out, r)
-		}
-	}
-	return limitRows(out, arg.Limit), nil
+	return r, nil
 }
 
 // beforeCursor is the queries' (created_at, id) < (cursor) row comparison;
@@ -174,89 +164,49 @@ func limitRows[T any](rows []T, limit int32) []T {
 	return rows
 }
 
-// Pay mimics database.Pay: refuses to overdraw, debits in place, and
-// replays a key that already paid.
-func (f fakeStore) Pay(_ context.Context, p database.PayParams) (database.PayResult, error) {
-	if f.payErr != nil {
-		return database.PayResult{}, f.payErr
+// Transfer mimics database.Transfer: refuses to overdraw, moves the money
+// in place, and replays a key that already transferred.
+func (f fakeStore) Transfer(_ context.Context, p database.TransferParams) (database.TransferResult, error) {
+	if f.transferErr != nil {
+		return database.TransferResult{}, f.transferErr
 	}
-	for _, accounts := range f.accounts {
-		for i := range accounts {
-			a := &accounts[i]
-			if a.ID != p.AccountID {
-				continue
-			}
-			if row, ok := f.paid[p.IdempotencyKey]; ok {
-				if row.AmountMinor != -p.AmountMinor {
-					return database.PayResult{}, database.ErrKeyReused
-				}
-				return database.PayResult{Transaction: row, BalanceMinor: a.BalanceMinor, Replayed: true}, nil
-			}
-			if a.BalanceMinor < p.AmountMinor {
-				return database.PayResult{}, database.ErrInsufficientFunds
-			}
-			a.BalanceMinor -= p.AmountMinor
-			row := db.GetTransactionByIdempotencyKeyRow{
-				ID: "pay-" + p.IdempotencyKey, Name: p.MerchantName, Description: "Payment", Kind: "out",
-				AmountMinor: -p.AmountMinor, Currency: p.Currency, MinorUnit: a.MinorUnit,
-				CreatedAt: time.Date(2026, 10, 13, 8, 0, 0, 0, time.UTC),
-			}
-			f.paid[p.IdempotencyKey] = row
-			var cb *database.CashbackResult
-			if f.campaign != nil {
-				cb = &database.CashbackResult{CampaignID: f.campaign.ID, AmountMinor: p.AmountMinor / 20, Reason: cashback.Awarded}
-				switch f.gate {
-				case "redis":
-					cb.Pending = true
-				case "down":
-					cb.AmountMinor, cb.Reason = 0, cashback.Unavailable
-				}
-			}
-			return database.PayResult{Transaction: row, BalanceMinor: a.BalanceMinor, Cashback: cb}, nil
+	from, to := f.account(p.SenderAccountID), f.account(p.RecipientAccountID)
+	if from == nil || to == nil {
+		return database.TransferResult{}, pgx.ErrNoRows
+	}
+	if p.SenderAccountID == p.RecipientAccountID {
+		return database.TransferResult{}, database.ErrSelfTransfer
+	}
+	if t, ok := f.sent[p.IdempotencyKey]; ok {
+		if t.row.AmountMinor != -p.AmountMinor || t.recipient != p.RecipientAccountID {
+			return database.TransferResult{}, database.ErrKeyReused
 		}
+		return database.TransferResult{Transaction: t.row, BalanceMinor: from.BalanceMinor, Replayed: true}, nil
 	}
-	return database.PayResult{}, pgx.ErrNoRows
+	if from.BalanceMinor < p.AmountMinor {
+		return database.TransferResult{}, database.ErrInsufficientFunds
+	}
+	from.BalanceMinor -= p.AmountMinor
+	to.BalanceMinor += p.AmountMinor
+	row := db.InsertPostingRow{
+		ID: "transfer-" + p.IdempotencyKey, Name: p.RecipientName, Description: "Transfer", Kind: "out",
+		AmountMinor: -p.AmountMinor, Currency: p.Currency, MinorUnit: from.MinorUnit,
+		CreatedAt: time.Date(2026, 10, 13, 8, 0, 0, 0, time.UTC),
+	}
+	f.sent[p.IdempotencyKey] = sentTransfer{row: row, recipient: p.RecipientAccountID}
+	return database.TransferResult{Transaction: row, BalanceMinor: from.BalanceMinor}, nil
 }
 
-// Redeem mimics database.Redeem: moves cash back to main, refuses to
-// redeem more than the balance, and replays a key that already redeemed.
-func (f fakeStore) Redeem(_ context.Context, p database.RedeemParams) (database.RedeemResult, error) {
-	if f.payErr != nil {
-		return database.RedeemResult{}, f.payErr
-	}
-	accounts := f.accounts[p.UserID]
-	var main, cb *db.ListAccountsRow
-	for i := range accounts {
-		switch accounts[i].Kind {
-		case "main":
-			main = &accounts[i]
-		case "cashback":
-			cb = &accounts[i]
+// account finds an account row by id, to change its balance in place.
+func (f fakeStore) account(id string) *db.ListAccountsRow {
+	for _, accounts := range f.accounts {
+		for i := range accounts {
+			if accounts[i].ID == id {
+				return &accounts[i]
+			}
 		}
 	}
-	if main == nil || cb == nil {
-		return database.RedeemResult{}, database.ErrNoCashbackAccount
-	}
-	if row, ok := f.paid[p.IdempotencyKey]; ok {
-		if row.AmountMinor != p.AmountMinor {
-			return database.RedeemResult{}, database.ErrKeyReused
-		}
-		return database.RedeemResult{Transaction: row, MainBalanceMinor: main.BalanceMinor,
-			CashbackBalanceMinor: cb.BalanceMinor, CashbackPendingMinor: cb.PendingMinor, MinorUnit: cb.MinorUnit, Replayed: true}, nil
-	}
-	if cb.BalanceMinor < p.AmountMinor {
-		return database.RedeemResult{}, database.ErrInsufficientFunds
-	}
-	cb.BalanceMinor -= p.AmountMinor
-	main.BalanceMinor += p.AmountMinor
-	row := db.GetTransactionByIdempotencyKeyRow{
-		ID: "redeem-" + p.IdempotencyKey, Name: "Cash back redeemed", Description: "To available balance",
-		Kind: "cashback", AmountMinor: p.AmountMinor, Currency: p.Currency, MinorUnit: cb.MinorUnit,
-		CreatedAt: time.Date(2026, 10, 13, 9, 0, 0, 0, time.UTC),
-	}
-	f.paid[p.IdempotencyKey] = row
-	return database.RedeemResult{Transaction: row, MainBalanceMinor: main.BalanceMinor,
-		CashbackBalanceMinor: cb.BalanceMinor, CashbackPendingMinor: cb.PendingMinor, MinorUnit: cb.MinorUnit}, nil
+	return nil
 }
 
 // fakeIdem is an in-memory idempotency.Store.
@@ -315,21 +265,25 @@ func demoStore(n int) fakeStore {
 	andi := make([]db.ListTransactionsRow, n)
 	for i := range andi {
 		andi[i] = db.ListTransactionsRow{
-			ID: fmt.Sprintf("00000000-0000-4000-8000-%012d", i), Name: "Kopi Kenangan", Description: "Payment", Kind: "out",
+			ID: fmt.Sprintf("00000000-0000-4000-8000-%012d", i), Name: "Kopi Kenangan", Description: "Transfer", Kind: "out",
 			AmountMinor: -3_500_000, Currency: "IDR", MinorUnit: 2,
 			CreatedAt: time.Date(2026, 10, 13, 8, 42-i, 0, 0, wib),
 		}
 	}
 	return fakeStore{
-		paid: map[string]db.GetTransactionByIdempotencyKeyRow{},
+		sent: map[string]sentTransfer{},
 		users: []db.GetUserRow{
-			{ID: andiID, Email: "andi@example.com", Name: "Andi Pratama"},
-			{ID: sarahID, Email: "sarah@example.com", Name: "Sarah Wijaya"},
+			{ID: andiID, Email: "andi@example.com", Name: "Andi Pratama", WalletID: andiWallet},
+			{ID: sarahID, Email: "sarah@example.com", Name: "Sarah Wijaya", WalletID: sarahWallet},
+			// Has no main account, so can't receive anything.
+			{ID: budiID, Email: "budi@example.com", Name: "Budi Santoso", WalletID: budiWallet},
 		},
 		accounts: map[string][]db.ListAccountsRow{
 			andiID: {
 				{ID: "acc-main", Kind: "main", Currency: "IDR", MinorUnit: 2, BalanceMinor: 1_245_000_000},
-				{ID: "acc-cb", Kind: "cashback", Currency: "IDR", MinorUnit: 2, BalanceMinor: 0},
+			},
+			sarahID: {
+				{ID: "acc-sarah", Kind: "main", Currency: "IDR", MinorUnit: 2, BalanceMinor: 0},
 			},
 		},
 		txns: map[string][]db.ListTransactionsRow{

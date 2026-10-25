@@ -49,7 +49,7 @@ func TestSignIn(t *testing.T) {
 			if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 				t.Fatalf("invalid JSON response: %v", err)
 			}
-			if want := (user{ID: andiID, Email: tt.wantEmail, Name: "Andi Pratama"}); resp.User != want {
+			if want := (user{ID: andiID, Email: tt.wantEmail, Name: "Andi Pratama", WalletID: andiWallet}); resp.User != want {
 				t.Errorf("user = %+v, want %+v", resp.User, want)
 			}
 		})

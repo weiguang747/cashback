@@ -36,7 +36,7 @@ export function deviceLocale(): DeviceLocale {
 
 /**
  * "Good morning", "Good afternoon" or "Good evening" for the device's local
- * time. Display only, so the device clock is fine here (unlike cash back limits).
+ * time. Display only, so the device clock is fine here.
  */
 export function greeting(now: Date = new Date()): string {
   const hour = now.getHours();

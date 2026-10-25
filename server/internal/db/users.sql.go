@@ -10,53 +10,87 @@ import (
 )
 
 const getUser = `-- name: GetUser :one
-SELECT id, email, name FROM users WHERE id = $1
+SELECT id, email, name, wallet_id FROM users WHERE id = $1
 `
 
 type GetUserRow struct {
-	ID    string
-	Email string
-	Name  string
+	ID       string
+	Email    string
+	Name     string
+	WalletID string
 }
 
 func (q *Queries) GetUser(ctx context.Context, id string) (GetUserRow, error) {
 	row := q.db.QueryRow(ctx, getUser, id)
 	var i GetUserRow
-	err := row.Scan(&i.ID, &i.Email, &i.Name)
+	err := row.Scan(
+		&i.ID,
+		&i.Email,
+		&i.Name,
+		&i.WalletID,
+	)
 	return i, err
 }
 
 const getUserByEmail = `-- name: GetUserByEmail :one
-SELECT id, email, name FROM users WHERE email = $1
+SELECT id, email, name, wallet_id FROM users WHERE email = $1
 `
 
 type GetUserByEmailRow struct {
-	ID    string
-	Email string
-	Name  string
+	ID       string
+	Email    string
+	Name     string
+	WalletID string
 }
 
 func (q *Queries) GetUserByEmail(ctx context.Context, email string) (GetUserByEmailRow, error) {
 	row := q.db.QueryRow(ctx, getUserByEmail, email)
 	var i GetUserByEmailRow
-	err := row.Scan(&i.ID, &i.Email, &i.Name)
+	err := row.Scan(
+		&i.ID,
+		&i.Email,
+		&i.Name,
+		&i.WalletID,
+	)
+	return i, err
+}
+
+const getUserByWalletID = `-- name: GetUserByWalletID :one
+SELECT id, name, wallet_id FROM users WHERE wallet_id = $1
+`
+
+type GetUserByWalletIDRow struct {
+	ID       string
+	Name     string
+	WalletID string
+}
+
+// Who owns a wallet id, for showing a payee's name before paying them.
+func (q *Queries) GetUserByWalletID(ctx context.Context, walletID string) (GetUserByWalletIDRow, error) {
+	row := q.db.QueryRow(ctx, getUserByWalletID, walletID)
+	var i GetUserByWalletIDRow
+	err := row.Scan(&i.ID, &i.Name, &i.WalletID)
 	return i, err
 }
 
 const upsertUser = `-- name: UpsertUser :one
-INSERT INTO users (email, name)
-VALUES ($1, $2)
-ON CONFLICT (email) DO UPDATE SET name = EXCLUDED.name
+INSERT INTO users (email, name, wallet_id)
+VALUES ($1, $2, COALESCE($3::text, lpad(floor(random() * 1e10)::bigint::text, 10, '0')))
+ON CONFLICT (email) DO UPDATE
+SET name = EXCLUDED.name, wallet_id = COALESCE($3::text, users.wallet_id)
 RETURNING id
 `
 
 type UpsertUserParams struct {
-	Email string
-	Name  string
+	Email    string
+	Name     string
+	WalletID *string
 }
 
+// wallet_id is optional: NULL keeps the user's id, or picks a random one
+// for a new user.
 func (q *Queries) UpsertUser(ctx context.Context, arg UpsertUserParams) (string, error) {
-	row := q.db.QueryRow(ctx, upsertUser, arg.Email, arg.Name)
+	row := q.db.QueryRow(ctx, upsertUser, arg.Email, arg.Name, arg.WalletID)
 	var id string
 	err := row.Scan(&id)
 	return id, err

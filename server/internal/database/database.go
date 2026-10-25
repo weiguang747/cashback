@@ -17,7 +17,7 @@ import (
 
 // DefaultMaxConns is the pool size unless DATABASE_URL sets pool_max_conns.
 // pgx's own default is the CPU count, which is 2-4 in a small container:
-// too few once payments queue on a campaign lock. Keep it well under the
+// too few once transfers queue on a busy account. Keep it well under the
 // server's max_connections (100 by default) times the number of instances.
 const DefaultMaxConns = 20
 

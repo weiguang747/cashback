@@ -1,23 +1,48 @@
 import * as Crypto from 'expo-crypto';
 import { Redirect, router, useLocalSearchParams } from 'expo-router';
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { StyleSheet, View } from 'react-native';
 
-import { Amount, Button, Keypad, Pill, Screen, ScreenHeader, Text, Tile, applyKey } from '@/components';
-import { findMerchant } from '@/data/merchants';
+import { Amount, Button, Keypad, Pill, Screen, ScreenHeader, Spinner, Text, Tile, applyKey } from '@/components';
 import { useAccounts } from '@/lib/accounts';
-import { ApiError, createPayment } from '@/lib/api';
+import { ApiError, createTransfer, lookupUser, type Payee } from '@/lib/api';
 import { compareMoney, formatMoney, wholeUnits } from '@/lib/format';
-import { recordPayment } from '@/lib/wallet';
+import { formatWalletId, parsePayee } from '@/lib/payee';
+import { recordTransfer } from '@/lib/wallet';
 import { colors, radii, spacing, type AmountSize } from '@/theme';
 
-/** Enter an amount and pay the chosen merchant from the main balance. */
+/** Codes for a transfer the server refused outright: nothing moved, and retrying won't help. */
+const DECLINED = new Set(['insufficient_funds', 'recipient_not_found', 'self_transfer', 'unsupported_currency']);
+
+/** Enter an amount and send it from the main balance to the scanned wallet. */
 export default function PayScreen() {
   // `key` comes back from the failure screen so "Try again" retries the
-  // same payment instead of starting a new one.
-  const params = useLocalSearchParams<{ merchantId?: string; amount?: string; currency?: string; key?: string }>();
-  const merchant = findMerchant(params.merchantId);
+  // same transfer instead of starting a new one.
+  const params = useLocalSearchParams<{ walletId?: string; amount?: string; currency?: string; key?: string }>();
+  const walletId = parsePayee(params.walletId ?? '');
   const { main, error } = useAccounts();
+
+  // Who the wallet belongs to, so the user sees the name before sending.
+  const [payee, setPayee] = useState<{ walletId: string; payee: Payee | null; error: string | null } | null>(null);
+  useEffect(() => {
+    if (!walletId) return;
+    const controller = new AbortController();
+    lookupUser(walletId, { signal: controller.signal }).then(
+      (p) => setPayee({ walletId, payee: p, error: null }),
+      (e: unknown) => {
+        if (controller.signal.aborted) return;
+        const message =
+          e instanceof ApiError && e.code === 'recipient_not_found'
+            ? 'No wallet has this ID. Check it and try again.'
+            : e instanceof ApiError
+              ? e.message
+              : 'Couldn’t look up this wallet.';
+        setPayee({ walletId, payee: null, error: message });
+      },
+    );
+    return () => controller.abort();
+  }, [walletId]);
+  const recipient = payee?.walletId === walletId ? payee : null;
   // Pay in the main account's currency. A retry from the failure screen
   // already knows it, so the amount shows before the balance loads.
   const currency = main?.balance.currency ?? params.currency;
@@ -32,45 +57,43 @@ export default function PayScreen() {
   const money = currency ? wholeUnits(amount, currency) : null;
   // Only a hint for the user; the server enforces the real check.
   const overBalance = main && money ? compareMoney(money, main.balance) > 0 : false;
-  const blocked = empty || overBalance || !main;
+  const blocked = empty || overBalance || !main || !recipient?.payee;
 
   const size: AmountSize = amount.length > 9 ? 'sm' : amount.length > 6 ? 'lg' : 'xl';
   const figureColor = empty ? colors.textPlaceholder : overBalance ? colors.danger : colors.text;
 
-  if (!merchant) return <Redirect href="/merchants" />;
+  if (!walletId) return <Redirect href="/scan" />;
 
   const pay = async () => {
-    if (blocked || processing || !money) return;
+    if (blocked || processing || !money || !recipient?.payee) return;
     if (attempt.current?.amount !== amount) attempt.current = { key: Crypto.randomUUID(), amount };
     const { key } = attempt.current;
 
     setProcessing(true);
     try {
-      const payment = await createPayment(
-        { merchantId: merchant.id, merchantName: merchant.name, amount: money },
-        key,
-      );
-      recordPayment(payment);
-      const { transaction, cashback } = payment;
+      const transfer = await createTransfer({ recipientWalletId: walletId, amount: money }, key);
+      recordTransfer(transfer);
+      const { transaction, recipient: to } = transfer;
       router.replace({
         pathname: '/payment-success',
         params: {
-          merchantName: transaction.name,
-          // The server's record of the payment; it's money out, so drop the sign.
+          recipientName: to.name,
+          recipientWalletId: to.walletId,
+          // The server's record of the transfer; it's money out, so drop the sign.
           amount: transaction.amount.value.replace(/^-/, ''),
           currency: transaction.amount.currency,
           transactionId: transaction.id,
           createdAt: transaction.createdAt,
-          ...(cashback
-            ? { cashbackAmount: cashback.amount.value, cashbackReason: cashback.reason, cashbackStatus: cashback.status }
-            : {}),
         },
       });
     } catch (e) {
-      const shared = { merchantId: merchant.id, amount, currency: money.currency };
-      if (e instanceof ApiError && e.code === 'insufficient_funds') {
-        // A definite decline: the next attempt is a new payment.
-        router.replace({ pathname: '/payment-failed', params: { ...shared, reason: 'insufficient' } });
+      const shared = { walletId, amount, currency: money.currency };
+      if (e instanceof ApiError && e.code && DECLINED.has(e.code)) {
+        // A definite decline: the next attempt is a new transfer.
+        router.replace({
+          pathname: '/payment-failed',
+          params: { ...shared, reason: e.code === 'insufficient_funds' ? 'insufficient' : 'declined', message: e.message },
+        });
       } else {
         // The outcome may be unknown (e.g. a timeout), so retry with the same key.
         router.replace({ pathname: '/payment-failed', params: { ...shared, reason: 'error', key } });
@@ -80,18 +103,26 @@ export default function PayScreen() {
 
   return (
     <Screen>
-      <ScreenHeader title="Simulate Pay" backLabel="Back to merchants" />
+      <ScreenHeader title="Send money" backLabel="Back to scan" />
 
       <View style={styles.payee}>
-        <Tile tone={merchant.tone} size={40} radius={radii.sm} label={merchant.name} />
+        <Tile tone="positive" size={40} radius={radii.sm} label={recipient?.payee?.name ?? walletId} />
         <View style={styles.payeeText}>
           <Text variant="micro" color="textMuted">
-            Paying to
+            Sending to
           </Text>
-          <Text variant="bodyStrong">{merchant.name}</Text>
+          {recipient?.payee ? (
+            <Text variant="bodyStrong">{recipient.payee.name}</Text>
+          ) : recipient?.error ? (
+            <Text variant="bodySmall" color="danger">
+              {recipient.error}
+            </Text>
+          ) : (
+            <Spinner color={colors.textMuted} />
+          )}
         </View>
         <Text variant="micro" color="textMuted">
-          {merchant.category}
+          {formatWalletId(walletId)}
         </Text>
       </View>
 
@@ -116,7 +147,7 @@ export default function PayScreen() {
       <Keypad disabled={processing} onPress={(k) => setAmount((a) => applyKey(a, k))} />
 
       <Button
-        label={processing ? 'Processing…' : money ? `Pay ${formatMoney(money)}` : 'Pay'}
+        label={processing ? 'Processing…' : money ? `Send ${formatMoney(money)}` : 'Send'}
         loading={processing}
         disabled={blocked}
         onPress={pay}

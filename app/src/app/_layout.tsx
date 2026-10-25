@@ -44,13 +44,12 @@ export default function RootLayout() {
         </Stack.Protected>
         <Stack.Protected guard={!!user}>
           <Stack.Screen name="home" options={{ gestureEnabled: false }} />
-          <Stack.Screen name="merchants" />
+          <Stack.Screen name="scan" />
+          <Stack.Screen name="my-qr" />
           <Stack.Screen name="pay" />
           <Stack.Screen name="payment-success" options={{ gestureEnabled: false }} />
           <Stack.Screen name="payment-failed" options={{ gestureEnabled: false }} />
-          <Stack.Screen name="redeem" />
           <Stack.Screen name="transactions" />
-          <Stack.Screen name="cashback" />
         </Stack.Protected>
       </Stack>
     </>
