@@ -56,7 +56,7 @@ export default function CashbackScreen() {
                 </Text>
               ) : null}
             </View>
-          ) : null
+          ) : undefined
         }
         renderSectionHeader={({ section }) => (
           <Text variant="overline" color="textMuted" accessibilityRole="header" style={styles.sectionHeader}>

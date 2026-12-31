@@ -37,12 +37,11 @@ export default function RootLayout() {
       <StatusBar style="dark" />
       <Stack screenOptions={{ headerShown: false, contentStyle: { backgroundColor: colors.background } }}>
         {/* Signing in or out flips these guards and the router redirects:
-            to home (the first screen available) after sign-in, and back
-            to sign-in after logout. */}
-        <Stack.Protected guard={!user}>
+            to home after sign-in, and back to sign-in after logout. */}
+        <Stack.Protected guard={!user} redirectTo="home">
           <Stack.Screen name="index" />
         </Stack.Protected>
-        <Stack.Protected guard={!!user}>
+        <Stack.Protected guard={!!user} redirectTo="index">
           <Stack.Screen name="home" options={{ gestureEnabled: false }} />
           <Stack.Screen name="merchants" />
           <Stack.Screen name="pay" />

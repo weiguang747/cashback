@@ -82,7 +82,7 @@ export default function TransactionsScreen() {
             <Text variant="caption" color="danger" accessibilityRole="alert" style={styles.refreshError}>
               Couldn’t refresh. {error}
             </Text>
-          ) : null
+          ) : undefined
         }
         ListEmptyComponent={
           data === null ? (

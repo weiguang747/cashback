@@ -38,7 +38,7 @@ Docs: https://docs.expo.dev/eas/index.md
 
 - If `ios/` and `android/` directories do not exist, they are generated (Continuous Native Generation). Never create or edit them by hand — configure native behavior in `app.json` and config plugins.
 - Expo Go only includes its bundled native modules. After adding a library with native code, the app needs a development build: `npx expo run:ios|android` locally, or `eas build --profile development`.
-- Prefer recommended Expo modules over third-party libraries, and check your available skills before adding dependencies. Docs: https://docs.expo.dev/versions/latest/index.md
+- Prefer recommended Expo modules over third-party libraries, and check your available skills before adding dependencies. Docs: https://docs.expo.dev/versions/v59.0.0/
 
 ---
 
@@ -46,7 +46,7 @@ Docs: https://docs.expo.dev/eas/index.md
 
 A wallet with payments, campaign cash back and redemption, backed by the Go API in `../server` (read `../server/AGENTS.md` for the server's money rules). The app displays money and asks the server to move it. **The server is the only authority on balances, limits and cash back**; anything the app checks is a hint for the user.
 
-Currently Expo SDK 57, React Native 0.86, React 19, TypeScript, Hermes, running in **Expo Go**. There's no development build or EAS setup yet: everything used must be in Expo Go (`expo-localization`, `expo-secure-store` and `expo-crypto` are).
+Currently Expo SDK 59 (beta), React Native 0.89, React 19.3, TypeScript, Hermes, running in **Expo Go**. There's no development build or EAS setup yet: everything used must be in Expo Go (`expo-localization`, `expo-secure-store` and `expo-crypto` are). Store builds of Expo Go stay on SDK 58 until early January 2027; SDK 59 Go is available through Expo CLI on Android devices/emulators and iOS simulators, and through `eas go` on iOS devices.
 
 ## Running against the API
 
